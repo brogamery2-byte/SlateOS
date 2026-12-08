@@ -6,6 +6,8 @@ SlateOS is the predecessor of **Slate**, the custom ROM for Nyxian. The long-ter
 
 > Status: **stage 0**. The kernel boots, prints to the screen and a serial port, reads the keyboard and runs a tiny built-in shell. There is no memory management, multitasking or filesystem yet. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
+**New to OS development?** Read [HOWWORK.md](HOWWORK.md). It explains how the code works step by step, and how to start writing an OS of your own.
+
 ## What works today
 
 - Boots through Multiboot (GRUB, or QEMU `-kernel`) on 32-bit x86 (i686)
@@ -45,6 +47,7 @@ src/boot.s              Multiboot header and entry point
 src/kernel.c            Console drivers and the shell
 linker.ld               Kernel memory layout
 iso/boot/grub/grub.cfg  GRUB menu entry for the ISO
+HOWWORK.md              How it works, and how to write your own OS
 docs/ROADMAP.md         Plan from console to desktop
 .github/workflows/      CI
 .devcontainer/          Codespaces setup
