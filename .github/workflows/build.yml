@@ -5,6 +5,9 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -22,7 +25,7 @@ jobs:
       - name: Check Multiboot header
         run: grub-file --is-x86-multiboot build/slateos.bin
 
-      - name: Boot in QEMU and check the boot log
+      - name: Boot the kernel in QEMU and check the boot log
         run: |
           timeout 15 qemu-system-i386 -m 128M -kernel build/slateos.bin -display none -serial file:serial.log || true
           cat serial.log
@@ -39,8 +42,30 @@ jobs:
       - name: Build ISO
         run: make iso
 
+      - name: Boot the ISO in QEMU and check the boot log
+        run: |
+          ls -l build/slateos.iso
+          timeout 25 qemu-system-i386 -m 128M -cdrom build/slateos.iso -boot d -display none -serial file:serial-iso.log || true
+          cat serial-iso.log
+          grep -q "SlateOS 0.0.3" serial-iso.log
+          grep -q "memory self-test passed" serial-iso.log
+
+      - name: Checksums
+        run: |
+          cd build
+          sha256sum slateos.iso slateos.bin > SHA256SUMS
+          cat SHA256SUMS
+
       - name: Upload ISO
         uses: actions/upload-artifact@v4
         with:
           name: slateos-iso
           path: build/slateos.iso
+
+      - name: Publish rolling release
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release delete nightly --cleanup-tag --yes || true
+          gh release create nightly build/slateos.iso build/slateos.bin build/SHA256SUMS --prerelease --title "SlateOS nightly" --notes "Latest build from main (${GITHUB_SHA::7}). Boot slateos.iso in UTM or QEMU." --target "$GITHUB_SHA"
