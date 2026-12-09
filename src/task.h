@@ -1,0 +1,47 @@
+#ifndef SLATEOS_TASK_H
+#define SLATEOS_TASK_H
+
+#include <stdint.h>
+#include <stdbool.h>
+
+#define MAX_TASKS       16
+#define TASK_STACK_SIZE 8192
+#define TASK_NAME_LEN   16
+#define TASK_INVALID    0xFFFFFFFFu
+
+enum task_state {
+    TASK_UNUSED = 0,   /* free slot in the task table */
+    TASK_READY,        /* can run, waiting for its turn */
+    TASK_RUNNING,      /* running right now */
+    TASK_SLEEPING,     /* waiting for a time to pass */
+    TASK_DEAD          /* finished, waiting to be cleaned up */
+};
+
+struct task {
+    uint32_t id;
+    char name[TASK_NAME_LEN];
+    enum task_state state;
+    uint32_t esp;          /* saved stack pointer while the task is not running */
+    uint8_t *stack;        /* lowest address of its kernel stack (0 for the boot task) */
+    uint32_t wake_tick;    /* when a sleeping task should wake up */
+    uint32_t cpu_ticks;    /* timer ticks spent running */
+    uint32_t work;         /* a counter tasks can use to show progress */
+};
+
+typedef void (*task_entry_t)(void *arg);
+
+void sched_init(void);                 /* turns the running code into task 0 and starts the scheduler */
+void sched_tick(uint32_t now);         /* called by the timer interrupt */
+
+uint32_t task_create(const char *name, task_entry_t entry, void *arg);   /* id, or TASK_INVALID */
+void task_yield(void);                 /* give up the rest of this time slice */
+void task_sleep(uint32_t ms);
+void task_exit(void);
+bool task_kill(uint32_t id);
+void task_reap(void);                  /* free the stacks of finished tasks */
+
+struct task *task_current(void);
+const struct task *task_slot(uint32_t index);   /* look at one slot of the task table */
+const char *task_state_name(enum task_state s);
+
+#endif

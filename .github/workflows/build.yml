@@ -29,7 +29,7 @@ jobs:
         run: |
           timeout 15 qemu-system-i386 -m 128M -kernel build/slateos.bin -display none -serial file:serial.log || true
           cat serial.log
-          grep -q "SlateOS 0.0.3" serial.log
+          grep -q "SlateOS 0.0.4" serial.log
           grep -q "GDT loaded" serial.log
           grep -q "IDT loaded" serial.log
           grep -q "timer is ticking" serial.log
@@ -37,7 +37,10 @@ jobs:
           grep -q "paging enabled" serial.log
           grep -q "kernel heap ready" serial.log
           grep -q "memory self-test passed" serial.log
+          grep -q "scheduler started" serial.log
+          grep -q "scheduler self-test passed" serial.log
           if grep -q "FAIL" serial.log; then exit 1; fi
+          if grep -q "KERNEL PANIC" serial.log; then exit 1; fi
 
       - name: Build ISO
         run: make iso
@@ -47,8 +50,8 @@ jobs:
           ls -l build/slateos.iso
           timeout 25 qemu-system-i386 -m 128M -cdrom build/slateos.iso -boot d -display none -serial file:serial-iso.log || true
           cat serial-iso.log
-          grep -q "SlateOS 0.0.3" serial-iso.log
-          grep -q "memory self-test passed" serial-iso.log
+          grep -q "SlateOS 0.0.4" serial-iso.log
+          grep -q "scheduler self-test passed" serial-iso.log
 
       - name: Checksums
         run: |

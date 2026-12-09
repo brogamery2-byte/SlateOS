@@ -20,10 +20,12 @@ The goal is a real, bootable operating system that starts as a console and later
 
 See [PHASE1.md](PHASE1.md) for interrupts and [MEMORY.md](MEMORY.md) for memory.
 
-## Phase 2 - Processes
+## Phase 2 - Processes (in progress)
 
-- [ ] Tasks and a scheduler
+- [x] Tasks and a preemptive round-robin scheduler (kernel threads), see [PROCESSES.md](PROCESSES.md)
+- [ ] Make the heap and the console safe against task switches (locks)
 - [ ] System calls and user mode (ring 3)
+- [ ] Per-process address spaces
 - [ ] ELF loader
 - [ ] Minimal C library for user programs
 
@@ -66,5 +68,5 @@ See [PHASE1.md](PHASE1.md) for interrupts and [MEMORY.md](MEMORY.md) for memory.
 - **Console before desktop.** Everything the desktop needs (memory, processes, filesystem) is built and tested through the console first.
 - **Test in QEMU.** CI boots every commit in QEMU and checks the serial output, so regressions show up early.
 - **Memory limits for now.** The page allocator manages the first 1 GiB of RAM, and the heap can grow to 16 MiB. Both are constants in `src/mem.c`.
-- **Code layout.** Memory lives in `src/mem.c`. Console, interrupts, timer, keyboard and the shell are still together in `src/kernel.c`, and get split into modules when phase 2 makes that worthwhile.
+- **Code layout.** Memory lives in `src/mem.c`, tasks in `src/task.c` and `src/switch.s`. Console, interrupts, timer, keyboard and the shell are still together in `src/kernel.c`, and get split into modules once more of the kernel needs to share them.
 - **Open decisions:** kernel language (C now, Rust possible later), filesystem choice, how Toolbox tools are packaged.

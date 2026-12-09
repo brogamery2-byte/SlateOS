@@ -1,9 +1,10 @@
 /*
- * SlateOS kernel - phase 1
+ * SlateOS kernel - phase 2
  *
  * Boots through Multiboot (GRUB, or QEMU -kernel), sets up its own GDT and
  * IDT, handles CPU exceptions and hardware interrupts (timer, keyboard),
- * manages memory (frames, paging, heap, see mem.c) and runs a tiny built-in
+ * manages memory (frames, paging, heap, see mem.c), runs several tasks at
+ * once with a preemptive scheduler (see task.c) and hosts a tiny built-in
  * shell on a VGA text console plus a serial console.
  */
 #include <stdint.h>
@@ -11,8 +12,10 @@
 #include <stdbool.h>
 #include <stdarg.h>
 #include "mem.h"
+#include "cpu.h"
+#include "task.h"
 
-#define SLATEOS_VERSION "0.0.3"
+#define SLATEOS_VERSION "0.0.4"
 #define MULTIBOOT_MAGIC 0x2BADB002u
 #define TIMER_HZ 100
 
@@ -361,6 +364,7 @@ static void kernel_panic(struct regs *r) {
     println(exception_names[r->int_no]);
     kprintf("  vector %u, error code %p\n", r->int_no, r->err_code);
     kprintf("  eip %p, cs %p, eflags %p\n", r->eip, r->cs, r->eflags);
+    kprintf("  running task: %s\n", task_current() ? task_current()->name : "(none)");
 
     if (r->int_no == 14) {
         uint32_t cr2;
@@ -381,8 +385,8 @@ void isr_handler(struct regs *r) {
         kernel_panic(r);
     } else if (r->int_no < 48) {
         uint32_t irq = r->int_no - 32;
+        pic_eoi(irq);   /* acknowledge first: the handler may switch to another task */
         if (irq_handlers[irq]) irq_handlers[irq]();
-        pic_eoi(irq);
     }
 }
 
@@ -392,6 +396,7 @@ static volatile uint32_t ticks = 0;
 
 static void timer_irq(void) {
     ticks++;
+    sched_tick(ticks);   /* may switch to another task */
 }
 
 static void timer_init(uint32_t hz) {
@@ -467,6 +472,25 @@ static char getc_blocking(void) {
     }
 }
 
+/* ---------- tasks used by the shell and the self-test ---------- */
+
+static bool sched_ok = false;
+
+/* Does nothing but count, as fast as it can. Shows that tasks are preempted. */
+static void spin_entry(void *arg) {
+    (void)arg;
+    for (;;) task_current()->work++;
+}
+
+/* Counts about ten times a second and sleeps in between. */
+static void worker_entry(void *arg) {
+    (void)arg;
+    for (;;) {
+        task_current()->work++;
+        task_sleep(100);
+    }
+}
+
 /* ---------- tiny shell ---------- */
 
 static uint32_t boot_magic;
@@ -479,6 +503,42 @@ static bool streq(const char *a, const char *b) {
         b++;
     }
     return *a == *b;
+}
+
+static uint32_t slen(const char *s) {
+    uint32_t n = 0;
+    while (s[n]) n++;
+    return n;
+}
+
+static bool parse_uint(const char *s, uint32_t *out) {
+    if (!*s) return false;
+    uint32_t v = 0;
+    for (; *s; s++) {
+        if (*s < '0' || *s > '9') return false;
+        v = v * 10 + (uint32_t)(*s - '0');
+    }
+    *out = v;
+    return true;
+}
+
+static uint32_t digits(uint32_t v) {
+    uint32_t n = 1;
+    while (v >= 10) {
+        v /= 10;
+        n++;
+    }
+    return n;
+}
+
+/* Print spaces until `used` characters have grown to `width`. */
+static void pad_to(uint32_t width, uint32_t used) {
+    for (uint32_t i = used; i < width; i++) term_putc(' ');
+}
+
+static void print_num_col(uint32_t v, uint32_t width) {
+    pad_to(width, digits(v));
+    term_dec(v);
 }
 
 static void readline(char *buf, size_t max) {
@@ -506,20 +566,22 @@ static void readline(char *buf, size_t max) {
 
 static void cmd_help(void) {
     println("SlateOS shell - built-in commands:");
-    println("  help       show this list");
-    println("  version    show the SlateOS version");
-    println("  about      what SlateOS is");
-    println("  echo ...   print text");
-    println("  uptime     time since boot, from the timer");
-    println("  mem        memory and heap usage");
-    println("  memtest    run the memory self-test again");
-    println("  toolbox    list Slate Toolbox tools (planned)");
-    println("  clear      clear the screen");
-    println("  crash      trigger a CPU exception on purpose");
-    println("  pagefault  read from address 0 (page fault)");
-    println("  reboot     restart the machine");
-    println("  halt       stop the CPU");
-    println("  test       this command is a test, pls ignore!");
+    println("  help         show this list");
+    println("  version      show the SlateOS version");
+    println("  about        what SlateOS is");
+    println("  echo ...     print text");
+    println("  uptime       time since boot, from the timer");
+    println("  mem          memory and heap usage");
+    println("  memtest      run the memory self-test again");
+    println("  ps           list tasks");
+    println("  spawn WHAT   start a task: worker or spin");
+    println("  kill ID      stop a task");
+    println("  toolbox      list Slate Toolbox tools (planned)");
+    println("  clear        clear the screen");
+    println("  crash        trigger a CPU exception on purpose");
+    println("  pagefault    read from address 0 (page fault)");
+    println("  reboot       restart the machine");
+    println("  halt         stop the CPU");
 }
 
 static void cmd_uptime(void) {
@@ -546,7 +608,60 @@ static void cmd_memtest(void) {
         println("The memory manager is not available.");
         return;
     }
-    println(memory_selftest() ? "Memory self-test passed." : "Memory self-test FAILED.");
+    /* The heap is not safe against task switches yet, so keep interrupts off. */
+    uint32_t f = irq_save();
+    bool passed = memory_selftest();
+    irq_restore(f);
+    println(passed ? "Memory self-test passed." : "Memory self-test FAILED.");
+}
+
+static void cmd_ps(void) {
+    if (!sched_ok) {
+        println("The scheduler is not running.");
+        return;
+    }
+    println("  ID  STATE       CPU    WORK  NAME");
+    for (uint32_t i = 0; i < MAX_TASKS; i++) {
+        const struct task *t = task_slot(i);
+        if (!t || t->state == TASK_UNUSED) continue;
+        const char *state = task_state_name(t->state);
+        print_num_col(t->id, 4);
+        term_write("  ");
+        term_write(state);
+        pad_to(9, slen(state));
+        print_num_col(t->cpu_ticks, 6);
+        print_num_col(t->work, 8);
+        term_write("  ");
+        println(t->name);
+    }
+}
+
+static void cmd_spawn(const char *what) {
+    if (!sched_ok) {
+        println("The scheduler is not running.");
+        return;
+    }
+    uint32_t id;
+    if (streq(what, "worker")) {
+        id = task_create("worker", worker_entry, 0);
+    } else if (streq(what, "spin")) {
+        id = task_create("spin", spin_entry, 0);
+    } else {
+        println("Usage: spawn worker | spawn spin");
+        return;
+    }
+    if (id == TASK_INVALID) println("Could not start the task (task table or memory is full).");
+    else kprintf("Started task %u. Try 'ps'.\n", id);
+}
+
+static void cmd_kill(const char *arg) {
+    uint32_t id;
+    if (!parse_uint(arg, &id)) {
+        println("Usage: kill ID   (see 'ps' for the IDs)");
+        return;
+    }
+    if (task_kill(id)) kprintf("Task %u stopped.\n", id);
+    else println("No such task, or it can't be stopped (the shell and idle are protected).");
 }
 
 static void cmd_pagefault(void) {
@@ -595,6 +710,9 @@ static void shell_exec(char *line) {
     else if (streq(line, "uptime")) cmd_uptime();
     else if (streq(line, "mem")) cmd_mem();
     else if (streq(line, "memtest")) cmd_memtest();
+    else if (streq(line, "ps")) cmd_ps();
+    else if (streq(line, "spawn")) cmd_spawn(args);
+    else if (streq(line, "kill")) cmd_kill(args);
     else if (streq(line, "toolbox")) cmd_toolbox();
     else if (streq(line, "clear")) term_clear();
     else if (streq(line, "crash")) __asm__ volatile("ud2");   /* invalid opcode exception */
@@ -660,6 +778,45 @@ static void memory_init(void) {
     mem_ready = true;
 }
 
+/* Start two busy tasks and check that both of them get to run while we wait. */
+static bool scheduler_selftest(void) {
+    uint32_t a = task_create("test-a", spin_entry, 0);
+    uint32_t b = task_create("test-b", spin_entry, 0);
+    if (a == TASK_INVALID || b == TASK_INVALID) return false;
+
+    uint32_t start = ticks;
+    while (ticks - start < 30) __asm__ volatile("hlt");
+
+    uint32_t wa = 0, wb = 0;
+    for (uint32_t i = 0; i < MAX_TASKS; i++) {
+        const struct task *t = task_slot(i);
+        if (t->state == TASK_UNUSED) continue;
+        if (t->id == a) wa = t->work;
+        if (t->id == b) wb = t->work;
+    }
+
+    task_kill(a);
+    task_kill(b);
+    task_reap();
+    return wa > 0 && wb > 0;
+}
+
+static void scheduler_start(void) {
+    if (!mem_ready) {
+        fail("scheduler (needs the memory manager)");
+        return;
+    }
+    sched_init();
+    ok("scheduler started (preemptive round robin, 100 Hz)");
+
+    if (!scheduler_selftest()) {
+        fail("scheduler self-test");
+        return;
+    }
+    ok("scheduler self-test passed (tasks run in parallel)");
+    sched_ok = true;
+}
+
 void kernel_main(uint32_t magic, uint32_t mbi_addr) {
     boot_magic = magic;
     mbi = (const uint32_t *)mbi_addr;
@@ -695,6 +852,7 @@ void kernel_main(uint32_t magic, uint32_t mbi_addr) {
     ok("keyboard is interrupt-driven");
 
     memory_init();
+    scheduler_start();
 
     println("");
     println("Type 'help' for a list of commands.");
@@ -702,6 +860,7 @@ void kernel_main(uint32_t magic, uint32_t mbi_addr) {
 
     char line[128];
     for (;;) {
+        if (sched_ok) task_reap();   /* free the stacks of tasks that have finished */
         color = C_GREEN;
         term_write("slate> ");
         color = C_WHITE;
