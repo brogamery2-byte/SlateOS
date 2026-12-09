@@ -519,6 +519,7 @@ static void cmd_help(void) {
     println("  pagefault  read from address 0 (page fault)");
     println("  reboot     restart the machine");
     println("  halt       stop the CPU");
+    println("  test       this command is a test, pls ignore!");
 }
 
 static void cmd_uptime(void) {
