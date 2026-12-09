@@ -4,17 +4,19 @@ A from-scratch operating system. It starts as a console, then grows a desktop.
 
 SlateOS is the predecessor of **Slate**, the custom ROM for Nyxian. The long-term plan is to bring the Slate Toolbox and the tools from earlier projects over to run natively on SlateOS.
 
-> Status: **stage 0**. The kernel boots, prints to the screen and a serial port, reads the keyboard and runs a tiny built-in shell. There is no memory management, multitasking or filesystem yet. See [docs/ROADMAP.md](docs/ROADMAP.md).
+> Status: **phase 1, part 1**. The kernel boots, sets up its own GDT and IDT, handles CPU exceptions and hardware interrupts (timer and keyboard), and runs a tiny built-in shell. There is no memory management, multitasking or filesystem yet. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
-**New to OS development?** Read [HOWWORK.md](HOWWORK.md). It explains how the code works step by step, and how to start writing an OS of your own.
+**New to OS development?** Read [HOWWORK.md](HOWWORK.md). It explains how the code works step by step, and how to start writing an OS of your own. Then read [docs/PHASE1.md](docs/PHASE1.md) for interrupts.
 
 ## What works today
 
 - Boots through Multiboot (GRUB, or QEMU `-kernel`) on 32-bit x86 (i686)
 - VGA text console (80x25) with scrolling and a hardware cursor
 - Serial console on COM1 (output and input), used by CI
-- PS/2 keyboard input with Shift support
-- Built-in shell: `help`, `version`, `about`, `echo`, `mem`, `toolbox`, `clear`, `reboot`, `halt`
+- Own GDT and IDT, with a `KERNEL PANIC` screen for CPU exceptions
+- PIC remapping and a 100 Hz timer
+- Interrupt-driven PS/2 keyboard with Shift support
+- Built-in shell: `help`, `version`, `about`, `echo`, `uptime`, `mem`, `toolbox`, `clear`, `crash`, `reboot`, `halt`
 
 The `toolbox` command only lists the tools that are planned. They are not implemented yet.
 
@@ -38,16 +40,18 @@ make iso            # build build/slateos.iso (bootable with GRUB)
 make run-iso        # boot the ISO in QEMU
 ```
 
-GitHub Actions builds the kernel and ISO on every push, boots it in QEMU and checks that the boot banner appears on the serial port. The ISO is uploaded as a build artifact.
+GitHub Actions builds the kernel and ISO on every push, boots it in QEMU and checks the boot log on the serial port (including that the timer interrupt fires). The ISO is uploaded as a build artifact.
 
 ## Layout
 
 ```
 src/boot.s              Multiboot header and entry point
-src/kernel.c            Console drivers and the shell
+src/interrupt.s         GDT/IDT loaders and interrupt entry stubs
+src/kernel.c            Console, interrupts, timer, keyboard and the shell
 linker.ld               Kernel memory layout
 iso/boot/grub/grub.cfg  GRUB menu entry for the ISO
 HOWWORK.md              How it works, and how to write your own OS
+docs/PHASE1.md          How interrupts work
 docs/ROADMAP.md         Plan from console to desktop
 .github/workflows/      CI
 .devcontainer/          Codespaces setup

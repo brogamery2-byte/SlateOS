@@ -6,7 +6,7 @@ CFLAGS  := -m32 -std=gnu11 -O2 -Wall -Wextra -ffreestanding -fno-builtin -fno-st
 LDFLAGS := -m elf_i386 -T linker.ld -nostdlib
 
 BUILD  := build
-OBJS   := $(BUILD)/boot.o $(BUILD)/kernel.o
+OBJS   := $(BUILD)/boot.o $(BUILD)/interrupt.o $(BUILD)/kernel.o
 KERNEL := $(BUILD)/slateos.bin
 ISO    := $(BUILD)/slateos.iso
 
@@ -17,10 +17,10 @@ all: $(KERNEL)
 $(BUILD):
 > mkdir -p $(BUILD)
 
-$(BUILD)/boot.o: src/boot.s | $(BUILD)
+$(BUILD)/%.o: src/%.s | $(BUILD)
 > $(CC) -m32 -c $< -o $@
 
-$(BUILD)/kernel.o: src/kernel.c | $(BUILD)
+$(BUILD)/%.o: src/%.c | $(BUILD)
 > $(CC) $(CFLAGS) -c $< -o $@
 
 $(KERNEL): $(OBJS) linker.ld

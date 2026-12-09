@@ -22,11 +22,14 @@ jobs:
       - name: Check Multiboot header
         run: grub-file --is-x86-multiboot build/slateos.bin
 
-      - name: Boot in QEMU and check the banner
+      - name: Boot in QEMU and check the boot log
         run: |
           timeout 15 qemu-system-i386 -kernel build/slateos.bin -display none -serial file:serial.log || true
           cat serial.log
-          grep -q "SlateOS 0.0.1" serial.log
+          grep -q "SlateOS 0.0.2" serial.log
+          grep -q "GDT loaded" serial.log
+          grep -q "IDT loaded" serial.log
+          grep -q "timer is ticking" serial.log
 
       - name: Build ISO
         run: make iso
