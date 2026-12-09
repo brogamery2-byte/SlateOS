@@ -3,11 +3,14 @@
  *
  * A task is one flow of execution with its own stack. The timer interrupt
  * switches between ready tasks every tick (round robin), so they appear to
- * run at the same time. For now all tasks are kernel threads (ring 0).
+ * run at the same time. Most tasks are kernel threads (ring 0). A task can
+ * also run a user program in ring 3 (see user.c).
  */
 #include "task.h"
 #include "mem.h"
 #include "cpu.h"
+#include "gdt.h"
+#include "user.h"
 
 /* from switch.s */
 extern void switch_context(uint32_t *old_esp, uint32_t new_esp);
@@ -60,6 +63,11 @@ static void schedule(void) {
 
     current = next;
     cur_index = (uint32_t)(next - tasks);
+
+    /* If this task is in user mode when the next interrupt arrives, the CPU
+       must start on this task's own kernel stack. */
+    if (next->stack) tss_set_kernel_stack((uint32_t)next->stack + TASK_STACK_SIZE);
+
     switch_context(&prev->esp, next->esp);
     /* We only get here again when prev is scheduled the next time. */
 }
@@ -88,7 +96,7 @@ void sched_tick(uint32_t now) {
     schedule();   /* preempt: every tick the next task gets the CPU */
 }
 
-uint32_t task_create(const char *name, task_entry_t entry, void *arg) {
+static uint32_t create(const char *name, task_entry_t entry, void *arg, bool user) {
     uint32_t f = irq_save();   /* the task table and the heap must not change under us */
 
     struct task *t = 0;
@@ -110,6 +118,7 @@ uint32_t task_create(const char *name, task_entry_t entry, void *arg) {
     t->wake_tick = 0;
     t->cpu_ticks = 0;
     t->work = 0;
+    t->user = user;
 
     /*
      * Build the stack the way switch_context expects to find it, so that
@@ -132,6 +141,14 @@ uint32_t task_create(const char *name, task_entry_t entry, void *arg) {
     return id;
 }
 
+uint32_t task_create(const char *name, task_entry_t entry, void *arg) {
+    return create(name, entry, arg, false);
+}
+
+uint32_t task_create_user(const char *name, task_entry_t entry, void *arg) {
+    return create(name, entry, arg, true);
+}
+
 void task_yield(void) {
     uint32_t f = irq_save();
     schedule();
@@ -148,7 +165,7 @@ void task_sleep(uint32_t ms) {
     irq_restore(f);
 }
 
-/* Called when a task's function returns. Never returns itself. */
+/* Called when a task's function returns, or when a user program exits or crashes. Never returns. */
 void task_exit(void) {
     (void)irq_save();
     current->state = TASK_DEAD;
@@ -171,6 +188,17 @@ bool task_kill(uint32_t id) {
     return found;
 }
 
+bool task_alive(uint32_t id) {
+    bool alive = false;
+    uint32_t f = irq_save();
+    for (uint32_t i = 0; i < MAX_TASKS; i++) {
+        const struct task *t = &tasks[i];
+        if (t->id == id && t->state != TASK_UNUSED && t->state != TASK_DEAD) alive = true;
+    }
+    irq_restore(f);
+    return alive;
+}
+
 /* A task can't free its own stack while it is still using it, so finished
    tasks are cleaned up later by somebody else. */
 void task_reap(void) {
@@ -178,6 +206,10 @@ void task_reap(void) {
     for (uint32_t i = 0; i < MAX_TASKS; i++) {
         struct task *t = &tasks[i];
         if (t->state == TASK_DEAD && t != current && t->stack) {
+            if (t->user) {
+                user_release();   /* give back the program's memory */
+                t->user = false;
+            }
             kfree(t->stack);
             t->stack = 0;
             t->state = TASK_UNUSED;

@@ -150,6 +150,9 @@ static void zero_page(uint32_t *p) {
  * Map the page at virtual address virt to the frame at physical address phys.
  * Creates the page table if it does not exist yet. Page tables live in frames
  * taken from the PMM, which are identity-mapped, so we can write to them directly.
+ *
+ * For user mode to reach a page, the "user" flag must be set on both the page
+ * table entry and the page directory entry above it.
  */
 bool paging_map(uint32_t virt, uint32_t phys, uint32_t flags) {
     uint32_t pdi = virt >> 22;
@@ -161,12 +164,39 @@ bool paging_map(uint32_t virt, uint32_t phys, uint32_t flags) {
         zero_page((uint32_t *)frame);
         page_directory[pdi] = frame | PAGE_PRESENT | PAGE_WRITE;
     }
+    if (flags & PAGE_USER) page_directory[pdi] |= PAGE_USER;
 
     uint32_t *table = (uint32_t *)(page_directory[pdi] & 0xFFFFF000u);
     table[pti] = (phys & 0xFFFFF000u) | (flags & 0xFFFu) | PAGE_PRESENT;
 
     if (paging_on) __asm__ volatile("invlpg (%0)" : : "r"(virt) : "memory");
     return true;
+}
+
+/* Remove a mapping. Returns the physical address that was mapped, or 0. */
+uint32_t paging_unmap(uint32_t virt) {
+    uint32_t pdi = virt >> 22;
+    uint32_t pti = (virt >> 12) & 0x3FF;
+    if (!(page_directory[pdi] & PAGE_PRESENT)) return 0;
+
+    uint32_t *table = (uint32_t *)(page_directory[pdi] & 0xFFFFF000u);
+    if (!(table[pti] & PAGE_PRESENT)) return 0;
+
+    uint32_t phys = table[pti] & 0xFFFFF000u;
+    table[pti] = 0;
+    if (paging_on) __asm__ volatile("invlpg (%0)" : : "r"(virt) : "memory");
+    return phys;
+}
+
+/* True if both the directory entry and the table entry allow user access. */
+bool paging_is_user_mapped(uint32_t virt) {
+    uint32_t pdi = virt >> 22;
+    uint32_t pti = (virt >> 12) & 0x3FF;
+    uint32_t need = PAGE_PRESENT | PAGE_USER;
+
+    if ((page_directory[pdi] & need) != need) return false;
+    uint32_t *table = (uint32_t *)(page_directory[pdi] & 0xFFFFF000u);
+    return (table[pti] & need) == need;
 }
 
 bool paging_init(void) {

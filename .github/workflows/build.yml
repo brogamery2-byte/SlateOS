@@ -27,10 +27,10 @@ jobs:
 
       - name: Boot the kernel in QEMU and check the boot log
         run: |
-          timeout 15 qemu-system-i386 -m 128M -kernel build/slateos.bin -display none -serial file:serial.log || true
+          timeout 20 qemu-system-i386 -m 128M -kernel build/slateos.bin -display none -serial file:serial.log || true
           cat serial.log
-          grep -q "SlateOS 0.0.4" serial.log
-          grep -q "GDT loaded" serial.log
+          grep -q "SlateOS 0.0.5" serial.log
+          grep -q "GDT and TSS loaded" serial.log
           grep -q "IDT loaded" serial.log
           grep -q "timer is ticking" serial.log
           grep -q "physical memory manager" serial.log
@@ -39,6 +39,10 @@ jobs:
           grep -q "memory self-test passed" serial.log
           grep -q "scheduler started" serial.log
           grep -q "scheduler self-test passed" serial.log
+          grep -q "Hello from user mode" serial.log
+          grep -q "hello exited with code 0" serial.log
+          grep -q "evil crashed" serial.log
+          grep -q "user-mode self-test passed" serial.log
           if grep -q "FAIL" serial.log; then exit 1; fi
           if grep -q "KERNEL PANIC" serial.log; then exit 1; fi
 
@@ -48,10 +52,10 @@ jobs:
       - name: Boot the ISO in QEMU and check the boot log
         run: |
           ls -l build/slateos.iso
-          timeout 25 qemu-system-i386 -m 128M -cdrom build/slateos.iso -boot d -display none -serial file:serial-iso.log || true
+          timeout 30 qemu-system-i386 -m 128M -cdrom build/slateos.iso -boot d -display none -serial file:serial-iso.log || true
           cat serial-iso.log
-          grep -q "SlateOS 0.0.4" serial-iso.log
-          grep -q "scheduler self-test passed" serial-iso.log
+          grep -q "SlateOS 0.0.5" serial-iso.log
+          grep -q "user-mode self-test passed" serial-iso.log
 
       - name: Checksums
         run: |

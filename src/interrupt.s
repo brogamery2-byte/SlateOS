@@ -99,16 +99,41 @@ STUB 45, 0
 STUB 46, 0
 STUB 47, 0
 
+/* System calls: vector 128 (0x80). Not in the table above, set up separately. */
+.global isr_syscall
+isr_syscall:
+    push $0
+    push $128
+    jmp isr_common
+
 /*
- * Common path: save all general registers, call the C handler with a pointer
- * to the saved state, then restore everything and return from the interrupt.
+ * Common path: save all registers, switch to the kernel's data segments, call
+ * the C handler with a pointer to the saved state, then restore everything and
+ * return from the interrupt.
+ *
+ * The segment registers are saved and restored because a user program has
+ * different ones than the kernel. After iret, the CPU would clear any that
+ * don't suit user mode, so we must put the user's own values back.
  */
 isr_common:
     pusha
+    push %ds
+    push %es
+    push %fs
+    push %gs
+    mov $0x10, %ax
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %fs
+    mov %ax, %gs
     cld
     push %esp
     call isr_handler
     add $4, %esp
+    pop %gs
+    pop %fs
+    pop %es
+    pop %ds
     popa
     add $8, %esp
     iret

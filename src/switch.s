@@ -42,4 +42,27 @@ task_trampoline:
 1:  hlt
     jmp 1b
 
+/*
+ * void enter_user_mode(uint32_t entry, uint32_t user_stack)
+ *
+ * The CPU only lowers its privilege level through iret. So we build the stack
+ * frame an interrupt would have left (ss, esp, eflags, cs, eip) with user
+ * values and execute iret. It "returns" into ring 3 at the program's entry.
+ */
+.global enter_user_mode
+enter_user_mode:
+    mov 4(%esp), %ecx      /* entry point */
+    mov 8(%esp), %edx      /* user stack pointer */
+    mov $0x23, %ax         /* user data selector */
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %fs
+    mov %ax, %gs
+    push $0x23             /* ss */
+    push %edx              /* esp */
+    push $0x202            /* eflags: interrupts on */
+    push $0x1B             /* cs: user code selector */
+    push %ecx              /* eip */
+    iret
+
 .section .note.GNU-stack,"",@progbits

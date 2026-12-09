@@ -2,10 +2,11 @@
  * SlateOS kernel - phase 2
  *
  * Boots through Multiboot (GRUB, or QEMU -kernel), sets up its own GDT and
- * IDT, handles CPU exceptions and hardware interrupts (timer, keyboard),
- * manages memory (frames, paging, heap, see mem.c), runs several tasks at
- * once with a preemptive scheduler (see task.c) and hosts a tiny built-in
- * shell on a VGA text console plus a serial console.
+ * IDT, handles CPU exceptions, hardware interrupts and system calls, manages
+ * memory (frames, paging, heap, see mem.c), runs several tasks at once with a
+ * preemptive scheduler (see task.c), runs user programs in ring 3 (see
+ * user.c) and hosts a tiny built-in shell on a VGA text console plus a
+ * serial console.
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -13,9 +14,12 @@
 #include <stdarg.h>
 #include "mem.h"
 #include "cpu.h"
+#include "gdt.h"
 #include "task.h"
+#include "user.h"
+#include "syscall.h"
 
-#define SLATEOS_VERSION "0.0.4"
+#define SLATEOS_VERSION "0.0.5"
 #define MULTIBOOT_MAGIC 0x2BADB002u
 #define TIMER_HZ 100
 
@@ -241,48 +245,12 @@ static void kprintf(const char *fmt, ...) {
     va_end(ap);
 }
 
-/* ---------- GDT (segments) ---------- */
-
-struct gdt_entry {
-    uint16_t limit_low;
-    uint16_t base_low;
-    uint8_t  base_mid;
-    uint8_t  access;
-    uint8_t  gran;
-    uint8_t  base_high;
-} __attribute__((packed));
+/* ---------- IDT (interrupts) ---------- */
 
 struct dt_ptr {
     uint16_t limit;
     uint32_t base;
 } __attribute__((packed));
-
-static struct gdt_entry gdt[3];
-static struct dt_ptr gdt_ptr;
-
-extern void gdt_flush(uint32_t ptr);
-
-static void gdt_set(int i, uint32_t base, uint32_t limit, uint8_t access, uint8_t gran) {
-    gdt[i].base_low  = base & 0xFFFF;
-    gdt[i].base_mid  = (base >> 16) & 0xFF;
-    gdt[i].base_high = (base >> 24) & 0xFF;
-    gdt[i].limit_low = limit & 0xFFFF;
-    gdt[i].gran      = ((limit >> 16) & 0x0F) | (gran & 0xF0);
-    gdt[i].access    = access;
-}
-
-static void gdt_init(void) {
-    gdt_ptr.limit = sizeof(gdt) - 1;
-    gdt_ptr.base  = (uint32_t)&gdt;
-
-    gdt_set(0, 0, 0, 0, 0);                    /* null descriptor */
-    gdt_set(1, 0, 0xFFFFFFFF, 0x9A, 0xCF);     /* kernel code, selector 0x08 */
-    gdt_set(2, 0, 0xFFFFFFFF, 0x92, 0xCF);     /* kernel data, selector 0x10 */
-
-    gdt_flush((uint32_t)&gdt_ptr);
-}
-
-/* ---------- IDT (interrupts) ---------- */
 
 struct idt_entry {
     uint16_t base_low;
@@ -297,20 +265,26 @@ static struct dt_ptr idt_ptr;
 
 extern void idt_flush(uint32_t ptr);
 extern uint32_t isr_stub_table[48];   /* from interrupt.s */
+extern void isr_syscall(void);        /* from interrupt.s */
 
-static void idt_set(int n, uint32_t handler) {
+static void idt_set(int n, uint32_t handler, uint8_t flags) {
     idt[n].base_low  = handler & 0xFFFF;
     idt[n].base_high = (handler >> 16) & 0xFFFF;
     idt[n].sel       = 0x08;   /* kernel code segment */
     idt[n].zero      = 0;
-    idt[n].flags     = 0x8E;   /* present, ring 0, 32-bit interrupt gate */
+    idt[n].flags     = flags;
 }
 
 static void idt_init(void) {
     idt_ptr.limit = sizeof(idt) - 1;
     idt_ptr.base  = (uint32_t)&idt;
 
-    for (int i = 0; i < 48; i++) idt_set(i, isr_stub_table[i]);
+    /* 0x8E = present, ring 0 only, 32-bit interrupt gate */
+    for (int i = 0; i < 48; i++) idt_set(i, isr_stub_table[i], 0x8E);
+
+    /* 0xEE = the same, but ring 3 may use it with the int instruction.
+       This is the door user programs use to call the kernel. */
+    idt_set(128, (uint32_t)isr_syscall, 0xEE);
 
     idt_flush((uint32_t)&idt_ptr);
 }
@@ -339,9 +313,11 @@ static void pic_eoi(uint32_t irq) {
 
 /* Register state saved by the stubs in interrupt.s (order matters). */
 struct regs {
+    uint32_t gs, fs, es, ds;                           /* pushed by isr_common */
     uint32_t edi, esi, ebp, esp, ebx, edx, ecx, eax;   /* pushed by pusha */
     uint32_t int_no, err_code;                         /* pushed by the stub */
     uint32_t eip, cs, eflags;                          /* pushed by the CPU */
+    uint32_t useresp, ss;                              /* pushed by the CPU, only if it came from user mode */
 };
 
 static const char *const exception_names[32] = {
@@ -356,6 +332,12 @@ static const char *const exception_names[32] = {
 };
 
 static void (*irq_handlers[16])(void);
+
+static volatile uint32_t ticks = 0;
+
+static volatile uint32_t syscall_count = 0;   /* how many system calls were made */
+static volatile uint32_t user_crashes = 0;    /* how many user programs the CPU stopped */
+static volatile int user_last_exit = -1;      /* exit code of the last user program that exited */
 
 static void kernel_panic(struct regs *r) {
     color = C_RED;
@@ -379,20 +361,80 @@ static void kernel_panic(struct regs *r) {
     for (;;) __asm__ volatile("cli; hlt");
 }
 
+/* A user program caused an exception. That is the program's fault, not the
+   kernel's: kill the program and carry on. */
+static void user_fault(struct regs *r) {
+    color = C_RED;
+    kprintf("\n[%s crashed: %s at eip %p", task_current()->name, exception_names[r->int_no], r->eip);
+    if (r->int_no == 14) {
+        uint32_t cr2;
+        __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));
+        kprintf(", address %p (%s)", cr2,
+                (r->err_code & 1) ? "protection violation" : "page not present");
+    }
+    println("]");
+    println("The CPU stopped it. The kernel is fine and keeps running.");
+    color = C_GREY;
+    user_crashes++;
+    task_exit();
+}
+
+/* System calls: eax = number, ebx/ecx/edx = arguments, result in eax. */
+static void syscall_handler(struct regs *r) {
+    syscall_count++;
+    switch (r->eax) {
+    case SYS_EXIT:
+        user_last_exit = (int)r->ebx;
+        kprintf("[%s exited with code %d]\n", task_current()->name, (int)r->ebx);
+        task_exit();
+        break;
+    case SYS_WRITE: {
+        uint32_t ptr = r->ebx;
+        uint32_t len = r->ecx;
+        /* never trust a pointer from user mode */
+        if (len > 1024 || !user_range_ok(ptr, len)) {
+            r->eax = (uint32_t)-1;
+            break;
+        }
+        for (uint32_t i = 0; i < len; i++) term_putc(((const char *)ptr)[i]);
+        r->eax = len;
+        break;
+    }
+    case SYS_GETPID:
+        r->eax = task_current()->id;
+        break;
+    case SYS_SLEEP:
+        task_sleep(r->ebx);
+        r->eax = 0;
+        break;
+    case SYS_UPTIME:
+        r->eax = ticks * (1000 / TIMER_HZ);
+        break;
+    case SYS_YIELD:
+        task_yield();
+        r->eax = 0;
+        break;
+    default:
+        r->eax = (uint32_t)-1;   /* unknown system call */
+        break;
+    }
+}
+
 /* Called from isr_common in interrupt.s for every interrupt. */
 void isr_handler(struct regs *r) {
     if (r->int_no < 32) {
-        kernel_panic(r);
+        if ((r->cs & 3) == 3) user_fault(r);   /* the exception came from user mode */
+        else kernel_panic(r);
     } else if (r->int_no < 48) {
         uint32_t irq = r->int_no - 32;
         pic_eoi(irq);   /* acknowledge first: the handler may switch to another task */
         if (irq_handlers[irq]) irq_handlers[irq]();
+    } else if (r->int_no == 128) {
+        syscall_handler(r);
     }
 }
 
 /* ---------- timer (PIT, IRQ0) ---------- */
-
-static volatile uint32_t ticks = 0;
 
 static void timer_irq(void) {
     ticks++;
@@ -576,6 +618,7 @@ static void cmd_help(void) {
     println("  ps           list tasks");
     println("  spawn WHAT   start a task: worker or spin");
     println("  kill ID      stop a task");
+    println("  run NAME     run a user program (ring 3): hello or evil");
     println("  toolbox      list Slate Toolbox tools (planned)");
     println("  clear        clear the screen");
     println("  crash        trigger a CPU exception on purpose");
@@ -664,6 +707,43 @@ static void cmd_kill(const char *arg) {
     else println("No such task, or it can't be stopped (the shell and idle are protected).");
 }
 
+/* Start a user program and wait until it has finished. */
+static enum user_result run_program(const char *name) {
+    uint32_t id = TASK_INVALID;
+    task_reap();   /* free the memory of any earlier program first */
+    enum user_result res = user_run(name, &id);
+    if (res != USER_OK) return res;
+
+    while (task_alive(id)) __asm__ volatile("hlt");
+    task_reap();
+    return USER_OK;
+}
+
+static void cmd_run(const char *name) {
+    if (!sched_ok) {
+        println("The scheduler is not running.");
+        return;
+    }
+    if (!*name) {
+        println("Usage: run NAME. Programs:");
+        for (uint32_t i = 0; user_program_name(i); i++) kprintf("  %s\n", user_program_name(i));
+        return;
+    }
+    switch (run_program(name)) {
+    case USER_OK:
+        break;
+    case USER_NO_SUCH_PROGRAM:
+        println("No such program. Run 'run' without a name to see the list.");
+        break;
+    case USER_BUSY:
+        println("Another user program is still running (one at a time for now).");
+        break;
+    case USER_NO_MEMORY:
+        println("Not enough memory to start the program.");
+        break;
+    }
+}
+
 static void cmd_pagefault(void) {
     volatile uint32_t addr = 0;   /* kept in a variable so the compiler can't see it is null */
     volatile uint32_t *p = (volatile uint32_t *)addr;
@@ -713,6 +793,7 @@ static void shell_exec(char *line) {
     else if (streq(line, "ps")) cmd_ps();
     else if (streq(line, "spawn")) cmd_spawn(args);
     else if (streq(line, "kill")) cmd_kill(args);
+    else if (streq(line, "run")) cmd_run(args);
     else if (streq(line, "toolbox")) cmd_toolbox();
     else if (streq(line, "clear")) term_clear();
     else if (streq(line, "crash")) __asm__ volatile("ud2");   /* invalid opcode exception */
@@ -817,6 +898,37 @@ static void scheduler_start(void) {
     sched_ok = true;
 }
 
+/*
+ * Run the two user programs. hello must exit normally and make system calls.
+ * evil tries to read kernel memory and must be stopped by the CPU. Afterwards
+ * no memory may be left over.
+ */
+static bool usermode_selftest(void) {
+    uint32_t calls_before = syscall_count;
+    user_last_exit = -1;
+    if (run_program("hello") != USER_OK) return false;
+    if (user_last_exit != 0 || syscall_count == calls_before) return false;
+    uint32_t free_after_first = pmm_free_frames();
+
+    uint32_t crashes_before = user_crashes;
+    if (run_program("evil") != USER_OK) return false;
+    if (user_crashes != crashes_before + 1) return false;
+
+    return pmm_free_frames() == free_after_first;   /* nothing leaked */
+}
+
+static void usermode_start(void) {
+    if (!sched_ok) {
+        fail("user mode (needs the scheduler)");
+        return;
+    }
+    if (!usermode_selftest()) {
+        fail("user-mode self-test");
+        return;
+    }
+    ok("user-mode self-test passed (ring 3, system calls, memory protection)");
+}
+
 void kernel_main(uint32_t magic, uint32_t mbi_addr) {
     boot_magic = magic;
     mbi = (const uint32_t *)mbi_addr;
@@ -836,9 +948,9 @@ void kernel_main(uint32_t magic, uint32_t mbi_addr) {
     println("");
 
     gdt_init();
-    ok("GDT loaded");
+    ok("GDT and TSS loaded (kernel and user segments)");
     idt_init();
-    ok("IDT loaded (CPU exceptions and IRQs)");
+    ok("IDT loaded (CPU exceptions, IRQs and system calls)");
     pic_init();
     ok("PIC remapped to vectors 32-47");
     timer_init(TIMER_HZ);
@@ -853,6 +965,7 @@ void kernel_main(uint32_t magic, uint32_t mbi_addr) {
 
     memory_init();
     scheduler_start();
+    usermode_start();
 
     println("");
     println("Type 'help' for a list of commands.");

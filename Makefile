@@ -5,8 +5,13 @@ LD      := ld
 CFLAGS  := -m32 -std=gnu11 -O2 -Wall -Wextra -ffreestanding -fno-builtin -fno-stack-protector -fno-pic -fno-pie -fno-asynchronous-unwind-tables -fno-tree-loop-distribute-patterns
 LDFLAGS := -m elf_i386 -T linker.ld -nostdlib
 
+# User programs are compiled like the kernel but linked at the user base address.
+USER_CFLAGS := $(CFLAGS) -Isrc -Iuser
+USER_PROGS  := hello evil
+
 BUILD  := build
-OBJS   := $(BUILD)/boot.o $(BUILD)/interrupt.o $(BUILD)/switch.o $(BUILD)/mem.o $(BUILD)/task.o $(BUILD)/kernel.o
+OBJS   := $(BUILD)/boot.o $(BUILD)/interrupt.o $(BUILD)/switch.o $(BUILD)/gdt.o $(BUILD)/mem.o $(BUILD)/task.o $(BUILD)/user.o $(BUILD)/userprog.o $(BUILD)/kernel.o
+USER_BINS := $(foreach p,$(USER_PROGS),$(BUILD)/$(p).bin)
 KERNEL := $(BUILD)/slateos.bin
 ISO    := $(BUILD)/slateos.iso
 
@@ -16,6 +21,17 @@ all: $(KERNEL)
 
 $(BUILD):
 > mkdir -p $(BUILD)
+
+# user programs: compile and link at 0x40000000, then strip down to the raw bytes
+$(BUILD)/%.elf: user/%.c user/usys.h user/user.ld src/syscall.h | $(BUILD)
+> $(CC) $(USER_CFLAGS) -nostdlib -static -T user/user.ld -o $@ $<
+
+$(BUILD)/%.bin: $(BUILD)/%.elf
+> objcopy -O binary $< $@
+
+# the raw user programs get embedded into the kernel
+$(BUILD)/userprog.o: src/userprog.s $(USER_BINS) | $(BUILD)
+> $(CC) -m32 -c $< -o $@
 
 $(BUILD)/%.o: src/%.s | $(BUILD)
 > $(CC) -m32 -c $< -o $@
