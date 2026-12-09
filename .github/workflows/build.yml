@@ -24,12 +24,17 @@ jobs:
 
       - name: Boot in QEMU and check the boot log
         run: |
-          timeout 15 qemu-system-i386 -kernel build/slateos.bin -display none -serial file:serial.log || true
+          timeout 15 qemu-system-i386 -m 128M -kernel build/slateos.bin -display none -serial file:serial.log || true
           cat serial.log
-          grep -q "SlateOS 0.0.2" serial.log
+          grep -q "SlateOS 0.0.3" serial.log
           grep -q "GDT loaded" serial.log
           grep -q "IDT loaded" serial.log
           grep -q "timer is ticking" serial.log
+          grep -q "physical memory manager" serial.log
+          grep -q "paging enabled" serial.log
+          grep -q "kernel heap ready" serial.log
+          grep -q "memory self-test passed" serial.log
+          if grep -q "FAIL" serial.log; then exit 1; fi
 
       - name: Build ISO
         run: make iso

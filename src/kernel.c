@@ -1,15 +1,18 @@
 /*
- * SlateOS kernel - phase 1 (part 1)
+ * SlateOS kernel - phase 1
  *
  * Boots through Multiboot (GRUB, or QEMU -kernel), sets up its own GDT and
  * IDT, handles CPU exceptions and hardware interrupts (timer, keyboard),
- * and runs a tiny built-in shell on a VGA text console plus a serial console.
+ * manages memory (frames, paging, heap, see mem.c) and runs a tiny built-in
+ * shell on a VGA text console plus a serial console.
  */
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
+#include <stdarg.h>
+#include "mem.h"
 
-#define SLATEOS_VERSION "0.0.2"
+#define SLATEOS_VERSION "0.0.3"
 #define MULTIBOOT_MAGIC 0x2BADB002u
 #define TIMER_HZ 100
 
@@ -164,6 +167,77 @@ static void put_hex32(uint32_t v) {
     }
 }
 
+/* ---------- kprintf ---------- */
+
+static void kprint_uint(uint32_t v, uint32_t base) {
+    char buf[32];
+    int i = 0;
+    if (v == 0) {
+        term_putc('0');
+        return;
+    }
+    while (v) {
+        uint32_t d = v % base;
+        buf[i++] = (char)(d < 10 ? '0' + d : 'a' + (d - 10));
+        v /= base;
+    }
+    while (i--) term_putc(buf[i]);
+}
+
+/* Supports %s %c %d %u %x %p and %%. */
+static void kprintf(const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    for (; *fmt; fmt++) {
+        if (*fmt != '%') {
+            term_putc(*fmt);
+            continue;
+        }
+        fmt++;
+        switch (*fmt) {
+        case 's': {
+            const char *s = va_arg(ap, const char *);
+            term_write(s ? s : "(null)");
+            break;
+        }
+        case 'c':
+            term_putc((char)va_arg(ap, int));
+            break;
+        case 'd': {
+            int v = va_arg(ap, int);
+            if (v < 0) {
+                term_putc('-');
+                kprint_uint((uint32_t)0 - (uint32_t)v, 10);
+            } else {
+                kprint_uint((uint32_t)v, 10);
+            }
+            break;
+        }
+        case 'u':
+            kprint_uint(va_arg(ap, uint32_t), 10);
+            break;
+        case 'x':
+            kprint_uint(va_arg(ap, uint32_t), 16);
+            break;
+        case 'p':
+            term_write("0x");
+            kprint_uint(va_arg(ap, uint32_t), 16);
+            break;
+        case '%':
+            term_putc('%');
+            break;
+        case 0:
+            va_end(ap);
+            return;
+        default:
+            term_putc('%');
+            term_putc(*fmt);
+            break;
+        }
+    }
+    va_end(ap);
+}
+
 /* ---------- GDT (segments) ---------- */
 
 struct gdt_entry {
@@ -285,18 +359,18 @@ static void kernel_panic(struct regs *r) {
     println("");
     term_write("KERNEL PANIC: ");
     println(exception_names[r->int_no]);
-    term_write("  vector ");
-    term_dec(r->int_no);
-    term_write(", error code ");
-    put_hex32(r->err_code);
-    println("");
-    term_write("  eip ");
-    put_hex32(r->eip);
-    term_write(", cs ");
-    put_hex32(r->cs);
-    term_write(", eflags ");
-    put_hex32(r->eflags);
-    println("");
+    kprintf("  vector %u, error code %p\n", r->int_no, r->err_code);
+    kprintf("  eip %p, cs %p, eflags %p\n", r->eip, r->cs, r->eflags);
+
+    if (r->int_no == 14) {
+        uint32_t cr2;
+        __asm__ volatile("mov %%cr2, %0" : "=r"(cr2));   /* the address that faulted */
+        kprintf("  page fault at address %p: %s on a %s in %s mode\n", cr2,
+                (r->err_code & 1) ? "protection violation" : "page not present",
+                (r->err_code & 2) ? "write" : "read",
+                (r->err_code & 4) ? "user" : "kernel");
+    }
+
     println("System halted.");
     for (;;) __asm__ volatile("cli; hlt");
 }
@@ -397,6 +471,7 @@ static char getc_blocking(void) {
 
 static uint32_t boot_magic;
 static const uint32_t *mbi;
+static bool mem_ready = false;
 
 static bool streq(const char *a, const char *b) {
     while (*a && *a == *b) {
@@ -431,39 +506,53 @@ static void readline(char *buf, size_t max) {
 
 static void cmd_help(void) {
     println("SlateOS shell - built-in commands:");
-    println("  help      show this list");
-    println("  version   show the SlateOS version");
-    println("  about     what SlateOS is");
-    println("  echo ...  print text");
-    println("  uptime    time since boot, from the timer");
-    println("  mem       show memory reported by the bootloader");
-    println("  toolbox   list Slate Toolbox tools (planned)");
-    println("  clear     clear the screen");
-    println("  crash     trigger a CPU exception on purpose");
-    println("  reboot    restart the machine");
-    println("  halt      stop the CPU");
+    println("  help       show this list");
+    println("  version    show the SlateOS version");
+    println("  about      what SlateOS is");
+    println("  echo ...   print text");
+    println("  uptime     time since boot, from the timer");
+    println("  mem        memory and heap usage");
+    println("  memtest    run the memory self-test again");
+    println("  toolbox    list Slate Toolbox tools (planned)");
+    println("  clear      clear the screen");
+    println("  crash      trigger a CPU exception on purpose");
+    println("  pagefault  read from address 0 (page fault)");
+    println("  reboot     restart the machine");
+    println("  halt       stop the CPU");
 }
 
 static void cmd_uptime(void) {
-    uint32_t t = ticks;
-    term_write("Uptime: ");
-    term_dec(t / TIMER_HZ);
-    term_write(" s (");
-    term_dec(t);
-    println(" ticks)");
+    kprintf("Uptime: %u s (%u ticks)\n", ticks / TIMER_HZ, ticks);
 }
 
 static void cmd_mem(void) {
-    if (boot_magic != MULTIBOOT_MAGIC || !(mbi[0] & 1)) {
-        println("No memory info from the bootloader.");
+    if (!mem_ready) {
+        println("The memory manager is not available.");
         return;
     }
-    term_write("Lower memory: ");
-    term_dec(mbi[1]);
-    println(" KiB");
-    term_write("Upper memory: ");
-    term_dec(mbi[2]);
-    println(" KiB");
+    uint32_t used, blocks, mapped;
+    heap_stats(&used, &blocks, &mapped);
+    kprintf("Physical memory: %u KiB free of %u KiB usable\n",
+            pmm_free_frames() * 4, pmm_total_frames() * 4);
+    kprintf("Kernel heap:     %u bytes in %u blocks in use, %u KiB mapped\n",
+            used, blocks, mapped / 1024);
+    if (boot_magic == MULTIBOOT_MAGIC && (mbi[0] & 1))
+        kprintf("Bootloader says: %u KiB lower, %u KiB upper\n", mbi[1], mbi[2]);
+}
+
+static void cmd_memtest(void) {
+    if (!mem_ready) {
+        println("The memory manager is not available.");
+        return;
+    }
+    println(memory_selftest() ? "Memory self-test passed." : "Memory self-test FAILED.");
+}
+
+static void cmd_pagefault(void) {
+    volatile uint32_t addr = 0;   /* kept in a variable so the compiler can't see it is null */
+    volatile uint32_t *p = (volatile uint32_t *)addr;
+    uint32_t v = *p;
+    (void)v;
 }
 
 static void cmd_toolbox(void) {
@@ -504,9 +593,11 @@ static void shell_exec(char *line) {
     else if (streq(line, "echo")) println(args);
     else if (streq(line, "uptime")) cmd_uptime();
     else if (streq(line, "mem")) cmd_mem();
+    else if (streq(line, "memtest")) cmd_memtest();
     else if (streq(line, "toolbox")) cmd_toolbox();
     else if (streq(line, "clear")) term_clear();
     else if (streq(line, "crash")) __asm__ volatile("ud2");   /* invalid opcode exception */
+    else if (streq(line, "pagefault")) cmd_pagefault();
     else if (streq(line, "reboot")) cmd_reboot();
     else if (streq(line, "halt")) cmd_halt();
     else {
@@ -520,11 +611,52 @@ static void shell_exec(char *line) {
 
 /* ---------- entry ---------- */
 
-static void ok(const char *msg) {
+static void ok_prefix(void) {
     color = C_GREEN;
     term_write("[ok] ");
     color = C_GREY;
+}
+
+static void ok(const char *msg) {
+    ok_prefix();
     println(msg);
+}
+
+static void fail(const char *msg) {
+    color = C_RED;
+    term_write("[FAIL] ");
+    color = C_GREY;
+    println(msg);
+}
+
+static void memory_init(void) {
+    if (!pmm_init(boot_magic, mbi)) {
+        fail("physical memory manager (no memory map from the bootloader)");
+        return;
+    }
+    ok_prefix();
+    kprintf("physical memory manager: %u KiB usable\n", pmm_total_frames() * 4);
+
+    if (!paging_init()) {
+        fail("paging");
+        return;
+    }
+    ok_prefix();
+    kprintf("paging enabled (identity map up to %u MiB, page 0 unmapped)\n",
+            pmm_limit() / (1024 * 1024));
+
+    if (!heap_init()) {
+        fail("kernel heap");
+        return;
+    }
+    ok("kernel heap ready");
+
+    if (!memory_selftest()) {
+        fail("memory self-test");
+        return;
+    }
+    ok("memory self-test passed (frames, heap, paging)");
+    mem_ready = true;
 }
 
 void kernel_main(uint32_t magic, uint32_t mbi_addr) {
@@ -560,6 +692,8 @@ void kernel_main(uint32_t magic, uint32_t mbi_addr) {
     while (ticks - start < 10) __asm__ volatile("hlt");
     ok("timer is ticking (100 Hz)");
     ok("keyboard is interrupt-driven");
+
+    memory_init();
 
     println("");
     println("Type 'help' for a list of commands.");

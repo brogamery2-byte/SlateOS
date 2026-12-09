@@ -6,7 +6,7 @@ CFLAGS  := -m32 -std=gnu11 -O2 -Wall -Wextra -ffreestanding -fno-builtin -fno-st
 LDFLAGS := -m elf_i386 -T linker.ld -nostdlib
 
 BUILD  := build
-OBJS   := $(BUILD)/boot.o $(BUILD)/interrupt.o $(BUILD)/kernel.o
+OBJS   := $(BUILD)/boot.o $(BUILD)/interrupt.o $(BUILD)/mem.o $(BUILD)/kernel.o
 KERNEL := $(BUILD)/slateos.bin
 ISO    := $(BUILD)/slateos.iso
 
@@ -21,7 +21,7 @@ $(BUILD)/%.o: src/%.s | $(BUILD)
 > $(CC) -m32 -c $< -o $@
 
 $(BUILD)/%.o: src/%.c | $(BUILD)
-> $(CC) $(CFLAGS) -c $< -o $@
+> $(CC) $(CFLAGS) -MMD -MP -c $< -o $@
 
 $(KERNEL): $(OBJS) linker.ld
 > $(LD) $(LDFLAGS) -o $@ $(OBJS)
@@ -36,13 +36,15 @@ $(ISO): $(KERNEL) iso/boot/grub/grub.cfg
 > grub-mkrescue -o $@ $(BUILD)/isodir
 
 run: $(KERNEL)
-> qemu-system-i386 -kernel $(KERNEL) -serial stdio
+> qemu-system-i386 -m 128M -kernel $(KERNEL) -serial stdio
 
 run-headless: $(KERNEL)
-> qemu-system-i386 -kernel $(KERNEL) -nographic
+> qemu-system-i386 -m 128M -kernel $(KERNEL) -nographic
 
 run-iso: $(ISO)
-> qemu-system-i386 -cdrom $(ISO) -serial stdio
+> qemu-system-i386 -m 128M -cdrom $(ISO) -serial stdio
 
 clean:
 > rm -rf $(BUILD)
+
+-include $(OBJS:.o=.d)

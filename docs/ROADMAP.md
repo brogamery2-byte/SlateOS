@@ -2,7 +2,7 @@
 
 The goal is a real, bootable operating system that starts as a console and later gets a desktop. Each phase should boot and be usable before the next one starts.
 
-## Phase 0 - Boot and console
+## Phase 0 - Boot and console (done)
 
 - [x] Multiboot entry, stack, jump into C
 - [x] VGA text console and serial console
@@ -10,15 +10,15 @@ The goal is a real, bootable operating system that starts as a console and later
 - [x] Tiny built-in shell
 - [x] Build system, QEMU smoke test in CI, bootable ISO
 
-## Phase 1 - Kernel fundamentals (in progress)
+## Phase 1 - Kernel fundamentals (done)
 
 - [x] GDT and IDT, CPU exception handlers
 - [x] PIC remap, timer (PIT), interrupt-driven keyboard
-- [ ] Physical memory manager (from the bootloader memory map)
-- [ ] Paging and a kernel heap (`kmalloc`)
-- [ ] `printf`-style kernel logging
+- [x] Physical memory manager (from the bootloader memory map)
+- [x] Paging and a kernel heap (`kmalloc`)
+- [x] `printf`-style kernel logging (`kprintf`)
 
-See [PHASE1.md](PHASE1.md) for how the finished part works.
+See [PHASE1.md](PHASE1.md) for interrupts and [MEMORY.md](MEMORY.md) for memory.
 
 ## Phase 2 - Processes
 
@@ -65,5 +65,6 @@ See [PHASE1.md](PHASE1.md) for how the finished part works.
 - **i686 first.** 32-bit x86 with GRUB and Multiboot is the simplest way to get a working kernel. A move to x86_64 with UEFI is a likely step around phases 2 to 3, before the codebase gets large.
 - **Console before desktop.** Everything the desktop needs (memory, processes, filesystem) is built and tested through the console first.
 - **Test in QEMU.** CI boots every commit in QEMU and checks the serial output, so regressions show up early.
-- **One big file for now.** `src/kernel.c` holds all the C code while it is small. It gets split into modules (console, interrupts, memory) as phase 1 finishes.
+- **Memory limits for now.** The page allocator manages the first 1 GiB of RAM, and the heap can grow to 16 MiB. Both are constants in `src/mem.c`.
+- **Code layout.** Memory lives in `src/mem.c`. Console, interrupts, timer, keyboard and the shell are still together in `src/kernel.c`, and get split into modules when phase 2 makes that worthwhile.
 - **Open decisions:** kernel language (C now, Rust possible later), filesystem choice, how Toolbox tools are packaged.
