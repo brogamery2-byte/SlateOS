@@ -18,11 +18,23 @@ uint32_t pmm_free_frames(void);
 uint32_t pmm_total_frames(void);         /* usable frames at boot */
 uint32_t pmm_limit(void);                /* end of the highest usable memory */
 
-/* Paging: virtual memory. */
+/*
+ * Paging: virtual memory.
+ *
+ * An "address space" is a page directory. The kernel has its own. Every user
+ * process gets one more, and each of those contains a copy of the kernel's
+ * entries, so the kernel is visible (but off limits) in all of them.
+ * Addresses of address spaces are physical addresses of their page directory.
+ * Address space 0 always means the kernel's own.
+ */
 bool     paging_init(void);
-bool     paging_map(uint32_t virt, uint32_t phys, uint32_t flags);
-uint32_t paging_unmap(uint32_t virt);              /* returns the frame that was mapped, or 0 */
-bool     paging_is_user_mapped(uint32_t virt);     /* can user mode access this page? */
+bool     paging_map(uint32_t virt, uint32_t phys, uint32_t flags);   /* in the kernel's address space */
+bool     paging_reserve_tables(uint32_t start, uint32_t end);        /* create the page tables for a kernel range now */
+uint32_t aspace_create(void);                                         /* a new, empty user address space, or 0 */
+bool     aspace_map(uint32_t aspace, uint32_t virt, uint32_t phys, uint32_t flags);
+void     aspace_destroy(uint32_t aspace);                             /* frees all its user pages and tables */
+void     paging_switch(uint32_t aspace);                              /* make an address space the active one */
+bool     paging_is_user_mapped(uint32_t virt);                        /* can user mode use this page, in the active space? */
 
 /* Kernel heap. */
 bool  heap_init(void);

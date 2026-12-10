@@ -4,13 +4,13 @@
  * A task is one flow of execution with its own stack. The timer interrupt
  * switches between ready tasks every tick (round robin), so they appear to
  * run at the same time. Most tasks are kernel threads (ring 0). A task can
- * also run a user program in ring 3 (see user.c).
+ * also run a user program in ring 3 (see user.c), and then it has an
+ * address space of its own.
  */
 #include "task.h"
 #include "mem.h"
 #include "cpu.h"
 #include "gdt.h"
-#include "user.h"
 
 /* from switch.s */
 extern void switch_context(uint32_t *old_esp, uint32_t new_esp);
@@ -68,6 +68,10 @@ static void schedule(void) {
        must start on this task's own kernel stack. */
     if (next->stack) tss_set_kernel_stack((uint32_t)next->stack + TASK_STACK_SIZE);
 
+    /* Every task sees its own address space. The kernel is mapped in all of
+       them, so the code that is running right now keeps working. */
+    paging_switch(next->pagedir);
+
     switch_context(&prev->esp, next->esp);
     /* We only get here again when prev is scheduled the next time. */
 }
@@ -96,7 +100,7 @@ void sched_tick(uint32_t now) {
     schedule();   /* preempt: every tick the next task gets the CPU */
 }
 
-static uint32_t create(const char *name, task_entry_t entry, void *arg, bool user) {
+static uint32_t create(const char *name, task_entry_t entry, void *arg, bool user, uint32_t pagedir) {
     uint32_t f = irq_save();   /* the task table and the heap must not change under us */
 
     struct task *t = 0;
@@ -119,6 +123,7 @@ static uint32_t create(const char *name, task_entry_t entry, void *arg, bool use
     t->cpu_ticks = 0;
     t->work = 0;
     t->user = user;
+    t->pagedir = user ? pagedir : 0;
 
     /*
      * Build the stack the way switch_context expects to find it, so that
@@ -142,11 +147,11 @@ static uint32_t create(const char *name, task_entry_t entry, void *arg, bool use
 }
 
 uint32_t task_create(const char *name, task_entry_t entry, void *arg) {
-    return create(name, entry, arg, false);
+    return create(name, entry, arg, false, 0);
 }
 
-uint32_t task_create_user(const char *name, task_entry_t entry, void *arg) {
-    return create(name, entry, arg, true);
+uint32_t task_create_user(const char *name, task_entry_t entry, void *arg, uint32_t pagedir) {
+    return create(name, entry, arg, true, pagedir);
 }
 
 void task_yield(void) {
@@ -207,7 +212,8 @@ void task_reap(void) {
         struct task *t = &tasks[i];
         if (t->state == TASK_DEAD && t != current && t->stack) {
             if (t->user) {
-                user_release();   /* give back the program's memory */
+                aspace_destroy(t->pagedir);   /* give back all of the program's memory */
+                t->pagedir = 0;
                 t->user = false;
             }
             kfree(t->stack);

@@ -4,9 +4,9 @@
  * Boots through Multiboot (GRUB, or QEMU -kernel), sets up its own GDT and
  * IDT, handles CPU exceptions, hardware interrupts and system calls, manages
  * memory (frames, paging, heap, see mem.c), runs several tasks at once with a
- * preemptive scheduler (see task.c), runs user programs in ring 3 (see
- * user.c) and hosts a tiny built-in shell on a VGA text console plus a
- * serial console.
+ * preemptive scheduler (see task.c), runs user programs in ring 3, each in
+ * an address space of its own (see user.c), and hosts a tiny built-in shell
+ * on a VGA text console plus a serial console.
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -19,7 +19,7 @@
 #include "user.h"
 #include "syscall.h"
 
-#define SLATEOS_VERSION "0.0.5"
+#define SLATEOS_VERSION "0.0.6"
 #define MULTIBOOT_MAGIC 0x2BADB002u
 #define TIMER_HZ 100
 
@@ -616,9 +616,10 @@ static void cmd_help(void) {
     println("  mem          memory and heap usage");
     println("  memtest      run the memory self-test again");
     println("  ps           list tasks");
-    println("  spawn WHAT   start a task: worker or spin");
+    println("  spawn WHAT   start a kernel task: worker or spin");
     println("  kill ID      stop a task");
-    println("  run NAME     run a user program (ring 3): hello or evil");
+    println("  run NAME     run a user program and wait: hello, evil, counter");
+    println("  start NAME   start a user program in the background");
     println("  toolbox      list Slate Toolbox tools (planned)");
     println("  clear        clear the screen");
     println("  crash        trigger a CPU exception on purpose");
@@ -707,6 +708,23 @@ static void cmd_kill(const char *arg) {
     else println("No such task, or it can't be stopped (the shell and idle are protected).");
 }
 
+static void list_programs(void) {
+    for (uint32_t i = 0; user_program_name(i); i++) kprintf("  %s\n", user_program_name(i));
+}
+
+static void report_user_error(enum user_result res) {
+    switch (res) {
+    case USER_OK:
+        break;
+    case USER_NO_SUCH_PROGRAM:
+        println("No such program. Run 'run' without a name to see the list.");
+        break;
+    case USER_NO_MEMORY:
+        println("Not enough memory to start the program.");
+        break;
+    }
+}
+
 /* Start a user program and wait until it has finished. */
 static enum user_result run_program(const char *name) {
     uint32_t id = TASK_INVALID;
@@ -726,22 +744,28 @@ static void cmd_run(const char *name) {
     }
     if (!*name) {
         println("Usage: run NAME. Programs:");
-        for (uint32_t i = 0; user_program_name(i); i++) kprintf("  %s\n", user_program_name(i));
+        list_programs();
         return;
     }
-    switch (run_program(name)) {
-    case USER_OK:
-        break;
-    case USER_NO_SUCH_PROGRAM:
-        println("No such program. Run 'run' without a name to see the list.");
-        break;
-    case USER_BUSY:
-        println("Another user program is still running (one at a time for now).");
-        break;
-    case USER_NO_MEMORY:
-        println("Not enough memory to start the program.");
-        break;
+    report_user_error(run_program(name));
+}
+
+/* Start a user program and come back right away. */
+static void cmd_start(const char *name) {
+    if (!sched_ok) {
+        println("The scheduler is not running.");
+        return;
     }
+    if (!*name) {
+        println("Usage: start NAME (runs in the background). Programs:");
+        list_programs();
+        return;
+    }
+    uint32_t id = TASK_INVALID;
+    task_reap();
+    enum user_result res = user_run(name, &id);
+    if (res == USER_OK) kprintf("Started %s as task %u. It runs in the background, see 'ps'.\n", name, id);
+    else report_user_error(res);
 }
 
 static void cmd_pagefault(void) {
@@ -794,6 +818,7 @@ static void shell_exec(char *line) {
     else if (streq(line, "spawn")) cmd_spawn(args);
     else if (streq(line, "kill")) cmd_kill(args);
     else if (streq(line, "run")) cmd_run(args);
+    else if (streq(line, "start")) cmd_start(args);
     else if (streq(line, "toolbox")) cmd_toolbox();
     else if (streq(line, "clear")) term_clear();
     else if (streq(line, "crash")) __asm__ volatile("ud2");   /* invalid opcode exception */
@@ -899,22 +924,33 @@ static void scheduler_start(void) {
 }
 
 /*
- * Run the two user programs. hello must exit normally and make system calls.
- * evil tries to read kernel memory and must be stopped by the CPU. Afterwards
- * no memory may be left over.
+ * Run the user programs.
+ *   hello    must exit normally and make system calls
+ *   evil     tries to read kernel memory and must be stopped by the CPU
+ *   counter  twice at the same time: two processes, each in its own address space
+ * Afterwards no memory may be left over.
  */
 static bool usermode_selftest(void) {
+    uint32_t free_before = pmm_free_frames();
+
     uint32_t calls_before = syscall_count;
     user_last_exit = -1;
     if (run_program("hello") != USER_OK) return false;
     if (user_last_exit != 0 || syscall_count == calls_before) return false;
-    uint32_t free_after_first = pmm_free_frames();
 
     uint32_t crashes_before = user_crashes;
     if (run_program("evil") != USER_OK) return false;
     if (user_crashes != crashes_before + 1) return false;
 
-    return pmm_free_frames() == free_after_first;   /* nothing leaked */
+    /* two copies of one program at once; the CI checks their output for isolation */
+    uint32_t a = TASK_INVALID, b = TASK_INVALID;
+    task_reap();
+    if (user_run("counter", &a) != USER_OK) return false;
+    if (user_run("counter", &b) != USER_OK) return false;
+    while (task_alive(a) || task_alive(b)) __asm__ volatile("hlt");
+    task_reap();
+
+    return pmm_free_frames() == free_before;   /* nothing leaked */
 }
 
 static void usermode_start(void) {
@@ -926,7 +962,7 @@ static void usermode_start(void) {
         fail("user-mode self-test");
         return;
     }
-    ok("user-mode self-test passed (ring 3, system calls, memory protection)");
+    ok("user-mode self-test passed (ring 3, system calls, separate address spaces)");
 }
 
 void kernel_main(uint32_t magic, uint32_t mbi_addr) {

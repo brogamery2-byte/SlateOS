@@ -26,7 +26,8 @@ struct task {
     uint32_t wake_tick;    /* when a sleeping task should wake up */
     uint32_t cpu_ticks;    /* timer ticks spent running */
     uint32_t work;         /* a counter tasks can use to show progress */
-    bool user;             /* runs a user program (ring 3) and owns user memory */
+    bool user;             /* runs a user program (ring 3) and owns an address space */
+    uint32_t pagedir;      /* its address space (page directory); 0 = the kernel's own */
 };
 
 typedef void (*task_entry_t)(void *arg);
@@ -34,14 +35,15 @@ typedef void (*task_entry_t)(void *arg);
 void sched_init(void);                 /* turns the running code into task 0 and starts the scheduler */
 void sched_tick(uint32_t now);         /* called by the timer interrupt */
 
-uint32_t task_create(const char *name, task_entry_t entry, void *arg);        /* id, or TASK_INVALID */
-uint32_t task_create_user(const char *name, task_entry_t entry, void *arg);   /* same, for a user program */
+uint32_t task_create(const char *name, task_entry_t entry, void *arg);   /* id, or TASK_INVALID */
+/* Same, for a user program. The task takes over the address space and frees it when it is cleaned up. */
+uint32_t task_create_user(const char *name, task_entry_t entry, void *arg, uint32_t pagedir);
 void task_yield(void);                 /* give up the rest of this time slice */
 void task_sleep(uint32_t ms);
 void task_exit(void);
 bool task_kill(uint32_t id);
 bool task_alive(uint32_t id);          /* still running, ready or sleeping? */
-void task_reap(void);                  /* free the stacks (and user memory) of finished tasks */
+void task_reap(void);                  /* free the stacks and address spaces of finished tasks */
 
 struct task *task_current(void);
 const struct task *task_slot(uint32_t index);   /* look at one slot of the task table */

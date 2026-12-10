@@ -4,9 +4,9 @@ A from-scratch operating system. It starts as a console, then grows a desktop.
 
 SlateOS is the predecessor of **Slate**, the custom ROM for Nyxian. The long-term plan is to bring the Slate Toolbox and the tools from earlier projects over to run natively on SlateOS.
 
-> Status: **phase 2, part 2**. The kernel boots, handles interrupts, manages memory, runs several tasks at once and can now run programs in user mode (ring 3) that talk to the kernel through system calls. Several programs at once, a filesystem and an ELF loader are still to come. See [docs/ROADMAP.md](docs/ROADMAP.md).
+> Status: **phase 2, part 3**. The kernel boots, handles interrupts, manages memory, runs several tasks at once and runs programs in user mode (ring 3), each in a private address space, that talk to the kernel through system calls. An ELF loader, a C library, a filesystem and users are still to come. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
-**New to OS development?** Read [HOWWORK.md](HOWWORK.md). It explains how the code works step by step, and how to start writing an OS of your own. Then read [docs/PHASE1.md](docs/PHASE1.md) (interrupts), [docs/MEMORY.md](docs/MEMORY.md) (memory), [docs/PROCESSES.md](docs/PROCESSES.md) (tasks and the scheduler) and [docs/USERMODE.md](docs/USERMODE.md) (user mode and system calls).
+**New to OS development?** Read [HOWWORK.md](HOWWORK.md). It explains how the code works step by step, and how to start writing an OS of your own. Then read [docs/PHASE1.md](docs/PHASE1.md) (interrupts), [docs/MEMORY.md](docs/MEMORY.md) (memory), [docs/PROCESSES.md](docs/PROCESSES.md) (tasks and the scheduler), [docs/USERMODE.md](docs/USERMODE.md) (user mode and system calls) and [docs/ADDRESS_SPACES.md](docs/ADDRESS_SPACES.md) (private memory for each program).
 
 ## What works today
 
@@ -18,23 +18,26 @@ SlateOS is the predecessor of **Slate**, the custom ROM for Nyxian. The long-ter
 - Interrupt-driven PS/2 keyboard with Shift support
 - Physical memory manager, paging (page 0 unmapped) and a growing kernel heap with `kmalloc` and `kfree`
 - Tasks (kernel threads) with context switching and a preemptive round-robin scheduler, plus `task_sleep`, `task_kill` and an idle task
-- **User mode (ring 3)**: user programs in `user/`, system calls through `int 0x80`, user and kernel memory kept apart by paging, and the kernel survives a crashing program
-- Boot-time self-tests for memory, the scheduler and user mode
-- Built-in shell: `help`, `version`, `about`, `echo`, `uptime`, `mem`, `memtest`, `ps`, `spawn`, `kill`, `run`, `toolbox`, `clear`, `crash`, `pagefault`, `reboot`, `halt`
+- **User mode (ring 3)**: user programs in `user/`, system calls through `int 0x80`, and the kernel survives a crashing program
+- **Address spaces**: every user process has its own page tables, so several programs run at once and cannot see each other's memory
+- Boot-time self-tests for memory, the scheduler and user mode, plus an isolation check in CI
+- Built-in shell: `help`, `version`, `about`, `echo`, `uptime`, `mem`, `memtest`, `ps`, `spawn`, `kill`, `run`, `start`, `toolbox`, `clear`, `crash`, `pagefault`, `reboot`, `halt`
 
 The `toolbox` command only lists the tools that are planned. They are not implemented yet.
 
 ## Try it
 
 ```
-slate> run hello      a user program: prints, sleeps, exits
-slate> run evil       a user program that tries to read kernel memory
-slate> spawn spin     a busy kernel task
+slate> run hello        a user program: prints, sleeps, exits
+slate> run evil         a user program that tries to read kernel memory
+slate> start counter    start a program in the background
+slate> start counter    ... and a second copy of it
 slate> ps
+slate> spawn spin       a busy kernel task
 slate> kill 3
 ```
 
-`evil` gets stopped by the CPU, and the kernel keeps running. `spin` counts as fast as it can and the shell stays responsive, because the timer takes the CPU away from it every 10 ms.
+`evil` gets stopped by the CPU, and the kernel keeps running. Both `counter` copies print the same address for their variable and each counts from 101 to 105 by itself, because each has its own memory.
 
 ## Build and run
 
@@ -56,7 +59,7 @@ make iso            # build build/slateos.iso (bootable with GRUB)
 make run-iso        # boot the ISO in QEMU
 ```
 
-GitHub Actions builds the kernel and ISO on every push, boots both in QEMU and checks the boot log on the serial port, including the memory, scheduler and user-mode self-tests. On pushes to `main` it also publishes `slateos.iso` and `slateos.bin` as the **nightly** release.
+GitHub Actions builds the kernel and ISO on every push, boots both in QEMU and checks the boot log on the serial port, including the memory, scheduler and user-mode self-tests and the isolation between processes. On pushes to `main` it also publishes `slateos.iso` and `slateos.bin` as the **nightly** release.
 
 ## Layout
 
@@ -66,7 +69,7 @@ src/interrupt.s         GDT/IDT loaders and interrupt entry stubs
 src/switch.s            Context switch, new tasks, jump into user mode
 src/kernel.c            Console, interrupts, system calls, timer, keyboard, shell
 src/gdt.c, src/gdt.h    Segments (kernel and user) and the TSS
-src/mem.c, src/mem.h    Page allocator, paging and the kernel heap
+src/mem.c, src/mem.h    Page allocator, paging, address spaces and the kernel heap
 src/task.c, src/task.h  Tasks and the scheduler
 src/user.c, src/user.h  Loading and starting user programs
 src/syscall.h           System call numbers
@@ -76,7 +79,7 @@ user/                   User programs and their tiny helper library
 linker.ld               Kernel memory layout
 iso/boot/grub/grub.cfg  GRUB menu entry for the ISO
 HOWWORK.md              How it works, and how to write your own OS
-docs/                   PHASE1, MEMORY, PROCESSES, USERMODE guides and the ROADMAP
+docs/                   PHASE1, MEMORY, PROCESSES, USERMODE, ADDRESS_SPACES guides and the ROADMAP
 .github/workflows/      CI
 .devcontainer/          Codespaces setup
 ```

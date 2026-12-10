@@ -2,7 +2,7 @@
  * SlateOS memory management
  *
  *   1. physical memory manager (PMM): a bitmap of 4 KiB frames
- *   2. paging: identity-maps RAM, can map more pages on demand
+ *   2. paging: the kernel's address space, plus one address space per user process
  *   3. kernel heap: kmalloc / kfree on top of the two above
  */
 #include "mem.h"
@@ -137,9 +137,10 @@ uint32_t pmm_free_frames(void)  { return free_frames; }
 uint32_t pmm_total_frames(void) { return total_frames; }
 uint32_t pmm_limit(void)        { return highest_frame * PAGE_SIZE; }
 
-/* ---------- paging ---------- */
+/* ---------- paging and address spaces ---------- */
 
-static uint32_t page_directory[1024] __attribute__((aligned(4096)));
+static uint32_t page_directory[1024] __attribute__((aligned(4096)));   /* the kernel's own address space */
+static uint32_t current_pd = 0;    /* physical address of the page directory that is loaded now */
 static bool paging_on = false;
 
 static void zero_page(uint32_t *p) {
@@ -147,55 +148,109 @@ static void zero_page(uint32_t *p) {
 }
 
 /*
- * Map the page at virtual address virt to the frame at physical address phys.
- * Creates the page table if it does not exist yet. Page tables live in frames
- * taken from the PMM, which are identity-mapped, so we can write to them directly.
+ * Map the page at virtual address virt to the frame at physical address phys,
+ * in the address space whose page directory is pd. Creates the page table if
+ * it does not exist yet. Page tables live in frames taken from the PMM, which
+ * are identity-mapped in every address space, so we can write to them directly.
  *
  * For user mode to reach a page, the "user" flag must be set on both the page
  * table entry and the page directory entry above it.
  */
-bool paging_map(uint32_t virt, uint32_t phys, uint32_t flags) {
+static bool map_in(uint32_t *pd, uint32_t virt, uint32_t phys, uint32_t flags) {
     uint32_t pdi = virt >> 22;
     uint32_t pti = (virt >> 12) & 0x3FF;
 
-    if (!(page_directory[pdi] & PAGE_PRESENT)) {
+    if (!(pd[pdi] & PAGE_PRESENT)) {
         uint32_t frame = pmm_alloc_frame();
         if (!frame) return false;
         zero_page((uint32_t *)frame);
-        page_directory[pdi] = frame | PAGE_PRESENT | PAGE_WRITE;
+        pd[pdi] = frame | PAGE_PRESENT | PAGE_WRITE;
     }
-    if (flags & PAGE_USER) page_directory[pdi] |= PAGE_USER;
+    if (flags & PAGE_USER) pd[pdi] |= PAGE_USER;
 
-    uint32_t *table = (uint32_t *)(page_directory[pdi] & 0xFFFFF000u);
+    uint32_t *table = (uint32_t *)(pd[pdi] & 0xFFFFF000u);
     table[pti] = (phys & 0xFFFFF000u) | (flags & 0xFFFu) | PAGE_PRESENT;
 
     if (paging_on) __asm__ volatile("invlpg (%0)" : : "r"(virt) : "memory");
     return true;
 }
 
-/* Remove a mapping. Returns the physical address that was mapped, or 0. */
-uint32_t paging_unmap(uint32_t virt) {
-    uint32_t pdi = virt >> 22;
-    uint32_t pti = (virt >> 12) & 0x3FF;
-    if (!(page_directory[pdi] & PAGE_PRESENT)) return 0;
-
-    uint32_t *table = (uint32_t *)(page_directory[pdi] & 0xFFFFF000u);
-    if (!(table[pti] & PAGE_PRESENT)) return 0;
-
-    uint32_t phys = table[pti] & 0xFFFFF000u;
-    table[pti] = 0;
-    if (paging_on) __asm__ volatile("invlpg (%0)" : : "r"(virt) : "memory");
-    return phys;
+bool paging_map(uint32_t virt, uint32_t phys, uint32_t flags) {
+    return map_in(page_directory, virt, phys, flags);
 }
 
-/* True if both the directory entry and the table entry allow user access. */
+bool aspace_map(uint32_t aspace, uint32_t virt, uint32_t phys, uint32_t flags) {
+    return map_in(aspace ? (uint32_t *)aspace : page_directory, virt, phys, flags);
+}
+
+/*
+ * Create the page tables for a range of kernel addresses right away, without
+ * mapping anything yet. Every user address space gets a copy of the kernel's
+ * directory entries when it is created, so kernel page tables that appear
+ * later would be missing from the older ones. Creating them up front avoids that.
+ */
+bool paging_reserve_tables(uint32_t start, uint32_t end) {
+    for (uint32_t addr = start; addr < end; addr += 0x400000u) {   /* one table covers 4 MiB */
+        uint32_t pdi = addr >> 22;
+        if (page_directory[pdi] & PAGE_PRESENT) continue;
+        uint32_t frame = pmm_alloc_frame();
+        if (!frame) return false;
+        zero_page((uint32_t *)frame);
+        page_directory[pdi] = frame | PAGE_PRESENT | PAGE_WRITE;
+    }
+    return true;
+}
+
+/* A new address space: empty, except that it shares the kernel's mappings. */
+uint32_t aspace_create(void) {
+    uint32_t frame = pmm_alloc_frame();
+    if (!frame) return 0;
+    uint32_t *pd = (uint32_t *)frame;
+    for (uint32_t i = 0; i < 1024; i++) {
+        uint32_t pde = page_directory[i];
+        /* copy the kernel's entries: the page tables themselves are shared */
+        pd[i] = ((pde & PAGE_PRESENT) && !(pde & PAGE_USER)) ? pde : 0;
+    }
+    return frame;
+}
+
+void paging_switch(uint32_t aspace) {
+    if (!paging_on) return;
+    uint32_t pd = aspace ? aspace : (uint32_t)page_directory;
+    if (pd == current_pd) return;
+    current_pd = pd;
+    __asm__ volatile("mov %0, %%cr3" : : "r"(pd) : "memory");   /* also flushes the TLB */
+}
+
+/* Free everything that belongs to the address space: user pages, user page tables, the directory. */
+void aspace_destroy(uint32_t aspace) {
+    if (!aspace) return;
+    if (current_pd == aspace) paging_switch(0);   /* never free the one in use */
+
+    uint32_t *pd = (uint32_t *)aspace;
+    for (uint32_t i = 0; i < 1024; i++) {
+        uint32_t pde = pd[i];
+        if (!(pde & PAGE_PRESENT) || !(pde & PAGE_USER)) continue;   /* kernel entries are shared, not ours */
+
+        uint32_t *table = (uint32_t *)(pde & 0xFFFFF000u);
+        for (uint32_t j = 0; j < 1024; j++) {
+            if (table[j] & PAGE_PRESENT) pmm_free_frame(table[j] & 0xFFFFF000u);
+        }
+        pmm_free_frame((uint32_t)table);
+        pd[i] = 0;
+    }
+    pmm_free_frame(aspace);
+}
+
+/* True if both the directory entry and the table entry allow user access, in the active address space. */
 bool paging_is_user_mapped(uint32_t virt) {
+    uint32_t *pd = current_pd ? (uint32_t *)current_pd : page_directory;
     uint32_t pdi = virt >> 22;
     uint32_t pti = (virt >> 12) & 0x3FF;
     uint32_t need = PAGE_PRESENT | PAGE_USER;
 
-    if ((page_directory[pdi] & need) != need) return false;
-    uint32_t *table = (uint32_t *)(page_directory[pdi] & 0xFFFFF000u);
+    if ((pd[pdi] & need) != need) return false;
+    uint32_t *table = (uint32_t *)(pd[pdi] & 0xFFFFF000u);
     return (table[pti] & need) == need;
 }
 
@@ -208,7 +263,8 @@ bool paging_init(void) {
         if (!paging_map(addr, addr, PAGE_WRITE)) return false;
     }
 
-    __asm__ volatile("mov %0, %%cr3" : : "r"((uint32_t)page_directory) : "memory");
+    current_pd = (uint32_t)page_directory;
+    __asm__ volatile("mov %0, %%cr3" : : "r"(current_pd) : "memory");
     uint32_t cr0;
     __asm__ volatile("mov %%cr0, %0" : "=r"(cr0));
     cr0 |= 0x80000000u;   /* PG bit: turn paging on */
@@ -276,6 +332,9 @@ static bool heap_grow(uint32_t need) {
 bool heap_init(void) {
     heap_head = heap_tail = 0;
     heap_end = HEAP_START;
+    /* all of the heap's page tables must exist before the first user address
+       space is created, so that every address space can see the whole heap */
+    if (!paging_reserve_tables(HEAP_START, HEAP_MAX)) return false;
     return heap_grow(HEAP_INITIAL);
 }
 

@@ -7,7 +7,7 @@ LDFLAGS := -m elf_i386 -T linker.ld -nostdlib
 
 # User programs are compiled like the kernel but linked at the user base address.
 USER_CFLAGS := $(CFLAGS) -Isrc -Iuser
-USER_PROGS  := hello evil
+USER_PROGS  := hello evil counter
 
 BUILD  := build
 OBJS   := $(BUILD)/boot.o $(BUILD)/interrupt.o $(BUILD)/switch.o $(BUILD)/gdt.o $(BUILD)/mem.o $(BUILD)/task.o $(BUILD)/user.o $(BUILD)/userprog.o $(BUILD)/kernel.o

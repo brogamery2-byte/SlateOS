@@ -27,9 +27,9 @@ jobs:
 
       - name: Boot the kernel in QEMU and check the boot log
         run: |
-          timeout 20 qemu-system-i386 -m 128M -kernel build/slateos.bin -display none -serial file:serial.log || true
+          timeout 25 qemu-system-i386 -m 128M -kernel build/slateos.bin -display none -serial file:serial.log || true
           cat serial.log
-          grep -q "SlateOS 0.0.5" serial.log
+          grep -q "SlateOS 0.0.6" serial.log
           grep -q "GDT and TSS loaded" serial.log
           grep -q "IDT loaded" serial.log
           grep -q "timer is ticking" serial.log
@@ -46,15 +46,26 @@ jobs:
           if grep -q "FAIL" serial.log; then exit 1; fi
           if grep -q "KERNEL PANIC" serial.log; then exit 1; fi
 
+      - name: Check that processes are isolated from each other
+        run: |
+          # Two copies of the counter program ran at the same time. Each one has the
+          # variable at the same address, and each must count 101 to 105 by itself.
+          # If they shared memory, one would count past 105.
+          test "$(grep -c 'counter at .* = 105' serial.log)" -eq 2
+          test "$(grep -c 'counter at .* = 101' serial.log)" -eq 2
+          if grep -q 'counter at .* = 106' serial.log; then exit 1; fi
+          # both copies printed the same address
+          test "$(grep -o 'counter at 0x[0-9a-f]*' serial.log | sort -u | wc -l)" -eq 1
+
       - name: Build ISO
         run: make iso
 
       - name: Boot the ISO in QEMU and check the boot log
         run: |
           ls -l build/slateos.iso
-          timeout 30 qemu-system-i386 -m 128M -cdrom build/slateos.iso -boot d -display none -serial file:serial-iso.log || true
+          timeout 35 qemu-system-i386 -m 128M -cdrom build/slateos.iso -boot d -display none -serial file:serial-iso.log || true
           cat serial-iso.log
-          grep -q "SlateOS 0.0.5" serial-iso.log
+          grep -q "SlateOS 0.0.6" serial-iso.log
           grep -q "user-mode self-test passed" serial-iso.log
 
       - name: Checksums

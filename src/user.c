@@ -1,13 +1,13 @@
 /*
- * SlateOS user programs: loading them into user memory and starting them.
+ * SlateOS user programs: loading them and starting them.
  *
  * The programs are built separately (user/*.c) and embedded in the kernel as
- * raw bytes. To run one, we copy it into fresh frames, map those frames at
- * USER_BASE with the "user" flag, add a stack, and start a task that jumps
- * to ring 3.
+ * raw bytes. To run one, we create a new address space, copy the program into
+ * fresh frames mapped at USER_BASE with the "user" flag, add a stack, and
+ * start a task that jumps to ring 3.
  *
- * Limitation: all user programs share one address space, so only one can
- * run at a time. Per-process address spaces come next.
+ * Every process gets its own address space, so any number of programs can run
+ * at once, even though all of them think they live at USER_BASE.
  */
 #include "user.h"
 #include "mem.h"
@@ -18,6 +18,7 @@ extern void enter_user_mode(uint32_t entry, uint32_t user_stack);   /* switch.s 
 
 extern const uint8_t user_hello_start[], user_hello_end[];   /* userprog.s */
 extern const uint8_t user_evil_start[], user_evil_end[];
+extern const uint8_t user_counter_start[], user_counter_end[];
 
 struct user_program {
     const char *name;
@@ -26,14 +27,12 @@ struct user_program {
 };
 
 static const struct user_program programs[] = {
-    { "hello", user_hello_start, user_hello_end },
-    { "evil",  user_evil_start,  user_evil_end  },
+    { "hello",   user_hello_start,   user_hello_end   },
+    { "evil",    user_evil_start,    user_evil_end    },
+    { "counter", user_counter_start, user_counter_end },
 };
 
 #define NPROGRAMS ((uint32_t)(sizeof(programs) / sizeof(programs[0])))
-
-static bool user_busy = false;
-static uint32_t user_code_pages = 0;
 
 static bool same(const char *a, const char *b) {
     while (*a && *a == *b) {
@@ -53,6 +52,22 @@ static void user_task_entry(void *arg) {
     enter_user_mode(USER_BASE, USER_STACK_TOP);
 }
 
+/* Allocate a frame, fill it from src (n bytes, the rest zero) and map it into the address space. */
+static bool map_new_page(uint32_t aspace, uint32_t virt, const uint8_t *src, uint32_t n) {
+    uint32_t frame = pmm_alloc_frame();
+    if (!frame) return false;
+
+    uint8_t *dst = (uint8_t *)frame;   /* RAM is identity-mapped in every address space */
+    for (uint32_t i = 0; i < n; i++) dst[i] = src[i];
+    for (uint32_t i = n; i < PAGE_SIZE; i++) dst[i] = 0;
+
+    if (!aspace_map(aspace, virt, frame, PAGE_USER | PAGE_WRITE)) {
+        pmm_free_frame(frame);
+        return false;
+    }
+    return true;
+}
+
 enum user_result user_run(const char *name, uint32_t *task_id) {
     const struct user_program *prog = 0;
     for (uint32_t i = 0; i < NPROGRAMS; i++) {
@@ -61,12 +76,12 @@ enum user_result user_run(const char *name, uint32_t *task_id) {
     if (!prog) return USER_NO_SUCH_PROGRAM;
 
     uint32_t f = irq_save();
-    if (user_busy) {
+
+    uint32_t aspace = aspace_create();
+    if (!aspace) {
         irq_restore(f);
-        return USER_BUSY;
+        return USER_NO_MEMORY;
     }
-    user_busy = true;
-    user_code_pages = 0;
 
     uint32_t size = (uint32_t)(prog->end - prog->start);
     uint32_t pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
@@ -75,46 +90,21 @@ enum user_result user_run(const char *name, uint32_t *task_id) {
 
     /* code and data: copy the program into frames mapped at USER_BASE */
     for (uint32_t i = 0; ok && i < pages; i++) {
-        uint32_t frame = pmm_alloc_frame();
-        if (!frame) {
-            ok = false;
-            break;
-        }
-        uint8_t *dst = (uint8_t *)frame;   /* RAM is identity-mapped, so the kernel can write it */
         uint32_t off = i * PAGE_SIZE;
         uint32_t n = size > off ? size - off : 0;
         if (n > PAGE_SIZE) n = PAGE_SIZE;
-        for (uint32_t j = 0; j < n; j++) dst[j] = prog->start[off + j];
-        for (uint32_t j = n; j < PAGE_SIZE; j++) dst[j] = 0;
-
-        if (!paging_map(USER_BASE + off, frame, PAGE_USER | PAGE_WRITE)) {
-            pmm_free_frame(frame);
-            ok = false;
-            break;
-        }
-        user_code_pages = i + 1;
+        ok = map_new_page(aspace, USER_BASE + off, prog->start + off, n);
     }
 
     /* stack: empty zeroed pages just below USER_STACK_TOP */
     for (uint32_t i = 0; ok && i < USER_STACK_PAGES; i++) {
-        uint32_t frame = pmm_alloc_frame();
-        if (!frame) {
-            ok = false;
-            break;
-        }
-        uint8_t *dst = (uint8_t *)frame;
-        for (uint32_t j = 0; j < PAGE_SIZE; j++) dst[j] = 0;
-        if (!paging_map(USER_STACK_TOP - (i + 1) * PAGE_SIZE, frame, PAGE_USER | PAGE_WRITE)) {
-            pmm_free_frame(frame);
-            ok = false;
-            break;
-        }
+        ok = map_new_page(aspace, USER_STACK_TOP - (i + 1) * PAGE_SIZE, prog->start, 0);
     }
 
     uint32_t id = TASK_INVALID;
-    if (ok) id = task_create_user(prog->name, user_task_entry, 0);
+    if (ok) id = task_create_user(prog->name, user_task_entry, 0, aspace);
     if (id == TASK_INVALID) {
-        user_release();
+        aspace_destroy(aspace);   /* frees everything mapped so far */
         irq_restore(f);
         return USER_NO_MEMORY;
     }
@@ -124,25 +114,11 @@ enum user_result user_run(const char *name, uint32_t *task_id) {
     return USER_OK;
 }
 
-void user_release(void) {
-    uint32_t f = irq_save();
-    for (uint32_t i = 0; i < user_code_pages; i++) {
-        uint32_t phys = paging_unmap(USER_BASE + i * PAGE_SIZE);
-        if (phys) pmm_free_frame(phys);
-    }
-    for (uint32_t i = 0; i < USER_STACK_PAGES; i++) {
-        uint32_t phys = paging_unmap(USER_STACK_TOP - (i + 1) * PAGE_SIZE);
-        if (phys) pmm_free_frame(phys);
-    }
-    user_code_pages = 0;
-    user_busy = false;
-    irq_restore(f);
-}
-
 /*
  * System calls receive pointers from user code. The kernel must never trust
  * them: a pointer into unmapped memory would crash the kernel itself. So we
- * check, page by page, that the whole range is user memory.
+ * check, page by page, that the whole range is user memory of the running
+ * process (the page tables checked are the ones that are active right now).
  */
 bool user_range_ok(uint32_t ptr, uint32_t len) {
     if (len == 0) return true;

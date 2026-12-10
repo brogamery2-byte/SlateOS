@@ -1,6 +1,6 @@
 # How user mode and system calls work (phase 2, part 2)
 
-This page explains how SlateOS runs programs with limited rights. Read [PROCESSES.md](PROCESSES.md) first. The code is in `src/gdt.c`, `src/user.c`, `src/switch.s` and `src/interrupt.s`, and the programs themselves are in `user/`.
+This page explains how SlateOS runs programs with limited rights. Read [PROCESSES.md](PROCESSES.md) first. The code is in `src/gdt.c`, `src/user.c`, `src/switch.s` and `src/interrupt.s`, and the programs themselves are in `user/`. How each program gets private memory is covered in [ADDRESS_SPACES.md](ADDRESS_SPACES.md).
 
 ## Why user mode?
 
@@ -78,7 +78,7 @@ This habit is one of the most important rules of kernel programming: everything 
 
 Every page table entry has a **user/supervisor** bit. If it is clear, only ring 0 can use the page. The kernel's identity mapping of RAM has it clear, so a user program can't read or write kernel memory. The user flag has to be set in the page directory entry as well as in the page table entry.
 
-User programs live at `0x40000000` (code and data), with a 16 KiB stack ending at `0x40100000`. `user_run` allocates fresh frames, copies the program into them and maps them there with `PAGE_USER`. When the program ends, `user_release` unmaps the pages and returns the frames. The boot self-test checks that nothing leaks.
+User programs live at `0x40000000` (code and data), with a 16 KiB stack ending at `0x40100000`. Each process has its own address space, so every program can use these same addresses without seeing the others. `user_run` creates the address space, allocates fresh frames, copies the program into them and maps them there with `PAGE_USER`. When the program ends, `aspace_destroy` returns all of its frames. The boot self-test checks that nothing leaks. See [ADDRESS_SPACES.md](ADDRESS_SPACES.md) for the details.
 
 ### 7. Exceptions in user mode
 
@@ -111,11 +111,10 @@ User programs are ordinary C files in `user/`, but they are not part of the kern
 
 The small helper library `user/usys.h` wraps the system calls so a program can call `sys_write(...)` instead of writing inline assembly each time.
 
-Rules for now: there is no C library, no `.bss` (don't use global variables without a value), and the program must start at `_start`.
+Rules for now: there is no C library, no `.bss` (give global variables a non-zero starting value), and the program must start at `_start`.
 
 ## Limitations
 
-- All user programs share one address space, so only **one runs at a time**. Giving each process its own page directory is the next step
 - The programs are raw blobs. An **ELF loader** will replace the raw-bytes trick
 - The system calls are few, and there is no way to read the keyboard from a user program yet
 
@@ -125,12 +124,13 @@ Rules for now: there is no C library, no `.bss` (don't use global variables with
 run            list the programs
 run hello      a normal program: prints, sleeps, exits
 run evil       tries to read kernel memory and gets stopped
+start counter  start a program in the background (twice, to see two processes)
 spawn spin     start a busy task, then run hello: both run together
 ```
 
 ## Exercises
 
-1. Write `user/count.c` that prints the numbers 1 to 5, one per second. Add it to `USER_PROGS` in the Makefile and to the table in `user.c` and `userprog.s`.
+1. Write `user/count.c` that prints the numbers 1 to 5, one per second. Add it to `USER_PROGS` in the Makefile, and to the table in `user.c` and `userprog.s`.
 2. Make `evil` do something else wrong: run the instruction `cli` (privileged), or write to address 0. What exception does each cause?
 3. Add a system call `SYS_TICKS` that returns the raw tick count, and use it from a program.
 4. Try a bad pointer: make a program call `sys_write((const char *)0x100000, 10)`. What does the kernel return, and why does it not crash?
@@ -139,7 +139,6 @@ spawn spin     start a busy task, then run hello: both run together
 
 ## What comes next
 
-- **Per-process address spaces.** One page directory per process, so programs can't even see each other, and several can run at once
 - **An ELF loader**, so programs can be real executables
 - **A small C library** with `printf`, `malloc` and friends, written on top of system calls
 

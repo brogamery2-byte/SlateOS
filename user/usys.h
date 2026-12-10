@@ -3,7 +3,8 @@
  * There is no C library yet, so everything is written here by hand.
  *
  * Rules for user programs for now: no global variables without a value
- * (there is no .bss), no standard library, and _start must be the entry point.
+ * (there is no .bss, so give globals a non-zero starting value), no standard
+ * library, and _start must be the entry point.
  */
 #ifndef USYS_H
 #define USYS_H
@@ -59,6 +60,35 @@ static inline void put_num(uint32_t v) {
     }
     while (i) out[n++] = buf[--i];
     sys_write(out, (uint32_t)n);
+}
+
+/*
+ * Building a whole line in a buffer and printing it with one sys_write keeps
+ * the line in one piece, even when other programs print at the same time.
+ * buf is the buffer and *n is how many characters it holds so far.
+ */
+static inline void buf_puts(char *buf, uint32_t *n, const char *s) {
+    while (*s) buf[(*n)++] = *s++;
+}
+
+static inline void buf_num(char *buf, uint32_t *n, uint32_t v) {
+    char tmp[12];
+    int i = 0;
+    if (v == 0) tmp[i++] = '0';
+    while (v) {
+        tmp[i++] = (char)('0' + v % 10);
+        v /= 10;
+    }
+    while (i) buf[(*n)++] = tmp[--i];
+}
+
+static inline void buf_hex(char *buf, uint32_t *n, uint32_t v) {
+    buf[(*n)++] = '0';
+    buf[(*n)++] = 'x';
+    for (int i = 28; i >= 0; i -= 4) {
+        uint32_t d = (v >> i) & 0xF;
+        buf[(*n)++] = (char)(d < 10 ? '0' + d : 'a' + (d - 10));
+    }
 }
 
 #endif
