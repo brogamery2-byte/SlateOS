@@ -1,0 +1,3 @@
+/tmp is not part of the initial ramdisk. It is a separate RAM disk that can be
+written. This file is hidden by it, and is here only so that the folder exists
+in the archive.

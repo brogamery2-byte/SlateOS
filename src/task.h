@@ -3,6 +3,7 @@
 
 #include <stdint.h>
 #include <stdbool.h>
+#include "syscall.h"
 
 #define MAX_TASKS       16
 #define TASK_STACK_SIZE 8192
@@ -31,6 +32,7 @@ struct task {
     uint32_t user_entry;   /* user programs: the address to start running at */
     uint32_t user_sp;      /* user programs: the stack pointer to start with */
     uint32_t brk;          /* user programs: the current end of the heap */
+    int fds[FD_MAX];       /* user programs: file descriptor -> VFS handle, -1 if not open */
 };
 
 typedef void (*task_entry_t)(void *arg);
@@ -51,7 +53,7 @@ void task_sleep(uint32_t ms);
 void task_exit(void);
 bool task_kill(uint32_t id);
 bool task_alive(uint32_t id);          /* still running, ready or sleeping? */
-void task_reap(void);                  /* free the stacks and address spaces of finished tasks */
+void task_reap(void);                  /* free the stacks, address spaces and open files of finished tasks */
 
 struct task *task_current(void);
 const struct task *task_slot(uint32_t index);   /* look at one slot of the task table */

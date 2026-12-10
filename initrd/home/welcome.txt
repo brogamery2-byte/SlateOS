@@ -1,0 +1,8 @@
+Welcome!
+
+This file is stored in the initial ramdisk, in the folder /home.
+You can read it with: cat /home/welcome.txt
+And count its lines, words and bytes with: wc /home/welcome.txt
+
+The programs that read it, ls, cat and wc, are small C programs in the user/
+folder of the SlateOS source. They are the first tools of the future Slate Toolbox.

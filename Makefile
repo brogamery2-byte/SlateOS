@@ -7,13 +7,14 @@ LDFLAGS := -m elf_i386 -T linker.ld -nostdlib
 
 # User programs are compiled like the kernel, with the C library's headers.
 USER_CFLAGS := $(CFLAGS) -Isrc -Iuser -Iuser/libc/include
-USER_PROGS  := hello evil counter libctest echo calc
+USER_PROGS  := hello evil counter libctest echo calc ls cat wc mkdir rm cp write filetest
 
 BUILD  := build
-OBJS   := $(BUILD)/boot.o $(BUILD)/interrupt.o $(BUILD)/switch.o $(BUILD)/gdt.o $(BUILD)/mem.o $(BUILD)/task.o $(BUILD)/elf.o $(BUILD)/user.o $(BUILD)/userprog.o $(BUILD)/kernel.o
+OBJS   := $(BUILD)/boot.o $(BUILD)/interrupt.o $(BUILD)/switch.o $(BUILD)/gdt.o $(BUILD)/mem.o $(BUILD)/kstring.o $(BUILD)/vfs.o $(BUILD)/fs_tar.o $(BUILD)/fs_ram.o $(BUILD)/fsys.o $(BUILD)/task.o $(BUILD)/elf.o $(BUILD)/user.o $(BUILD)/initrd.o $(BUILD)/kernel.o
 USER_ELFS := $(foreach p,$(USER_PROGS),$(BUILD)/$(p).elf)
-LIBC_OBJS := $(BUILD)/libc/string.o $(BUILD)/libc/stdio.o $(BUILD)/libc/stdlib.o $(BUILD)/libc/syscalls.o
-LIBC_HEADERS := $(wildcard user/libc/include/*.h)
+LIBC_OBJS := $(BUILD)/libc/string.o $(BUILD)/libc/stdio.o $(BUILD)/libc/stdlib.o $(BUILD)/libc/syscalls.o $(BUILD)/libc/file.o
+LIBC_HEADERS := $(wildcard user/libc/include/*.h) $(wildcard user/libc/include/sys/*.h)
+INITRD_FILES := $(shell find initrd -type f)
 KERNEL := $(BUILD)/slateos.bin
 ISO    := $(BUILD)/slateos.iso
 
@@ -39,8 +40,16 @@ $(BUILD)/%.elf: user/%.c user/user.ld $(BUILD)/libc/crt0.o $(LIBC_OBJS) $(LIBC_H
 > $(CC) $(USER_CFLAGS) -nostdlib -static -T user/user.ld -o $@ $(BUILD)/libc/crt0.o $< $(LIBC_OBJS)
 > strip --strip-all $@
 
-# the ELF files get embedded into the kernel
-$(BUILD)/userprog.o: src/userprog.s $(USER_ELFS) | $(BUILD)
+# the initial ramdisk: a tar archive of the initrd/ folder plus all the programs in /bin
+$(BUILD)/initrd.tar: $(USER_ELFS) $(INITRD_FILES) | $(BUILD)
+> rm -rf $(BUILD)/initrd_root
+> mkdir -p $(BUILD)/initrd_root/bin
+> cp -r initrd/. $(BUILD)/initrd_root/
+> for p in $(USER_PROGS); do cp $(BUILD)/$$p.elf $(BUILD)/initrd_root/bin/$$p; done
+> tar --format=ustar --owner=0 --group=0 --numeric-owner --mtime=@0 --sort=name -cf $@ -C $(BUILD)/initrd_root .
+
+# the archive gets embedded into the kernel
+$(BUILD)/initrd.o: src/initrd.s $(BUILD)/initrd.tar | $(BUILD)
 > $(CC) -m32 -c $< -o $@
 
 $(BUILD)/%.o: src/%.s | $(BUILD)

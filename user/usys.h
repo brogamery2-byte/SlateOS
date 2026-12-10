@@ -20,8 +20,40 @@ static inline __attribute__((noreturn)) void sys_exit(int code) {
     for (;;) {}
 }
 
-static inline int sys_write(const char *s, uint32_t len) {
-    return syscall3(SYS_WRITE, (uint32_t)s, len, 0);
+static inline int sys_write(int fd, const void *buf, uint32_t len) {
+    return syscall3(SYS_WRITE, (uint32_t)fd, (uint32_t)buf, len);
+}
+
+static inline int sys_read(int fd, void *buf, uint32_t len) {
+    return syscall3(SYS_READ, (uint32_t)fd, (uint32_t)buf, len);
+}
+
+static inline int sys_open(const char *path, int flags) {
+    return syscall3(SYS_OPEN, (uint32_t)path, (uint32_t)flags, 0);
+}
+
+static inline int sys_close(int fd) {
+    return syscall3(SYS_CLOSE, (uint32_t)fd, 0, 0);
+}
+
+static inline int sys_lseek(int fd, int offset, int whence) {
+    return syscall3(SYS_LSEEK, (uint32_t)fd, (uint32_t)offset, (uint32_t)whence);
+}
+
+static inline int sys_stat(const char *path, struct sys_stat *st) {
+    return syscall3(SYS_STAT, (uint32_t)path, (uint32_t)st, 0);
+}
+
+static inline int sys_readdir(int fd, uint32_t index, struct sys_dirent *out) {
+    return syscall3(SYS_READDIR, (uint32_t)fd, index, (uint32_t)out);
+}
+
+static inline int sys_mkdir(const char *path) {
+    return syscall3(SYS_MKDIR, (uint32_t)path, 0, 0);
+}
+
+static inline int sys_unlink(const char *path) {
+    return syscall3(SYS_UNLINK, (uint32_t)path, 0, 0);
 }
 
 static inline int sys_getpid(void) {

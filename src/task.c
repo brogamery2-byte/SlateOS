@@ -11,6 +11,7 @@
 #include "mem.h"
 #include "cpu.h"
 #include "gdt.h"
+#include "fsys.h"
 
 /* from switch.s */
 extern void switch_context(uint32_t *old_esp, uint32_t new_esp);
@@ -83,6 +84,7 @@ void sched_init(void) {
     tasks[0].id = next_id++;
     copy_name(tasks[0].name, "shell");
     tasks[0].state = TASK_RUNNING;
+    for (uint32_t i = 0; i < FD_MAX; i++) tasks[0].fds[i] = -1;
     current = &tasks[0];
     cur_index = 0;
 
@@ -128,6 +130,7 @@ static uint32_t create(const char *name, task_entry_t entry, void *arg, bool use
     t->user_entry = user_entry;
     t->user_sp = user_sp;
     t->brk = brk;
+    for (uint32_t i = 0; i < FD_MAX; i++) t->fds[i] = -1;   /* no files open */
 
     /*
      * Build the stack the way switch_context expects to find it, so that
@@ -217,6 +220,7 @@ void task_reap(void) {
         struct task *t = &tasks[i];
         if (t->state == TASK_DEAD && t != current && t->stack) {
             if (t->user) {
+                fsys_close_all(t->fds);       /* close the files it left open */
                 aspace_destroy(t->pagedir);   /* give back all of the program's memory */
                 t->pagedir = 0;
                 t->user = false;

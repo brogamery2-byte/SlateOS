@@ -32,11 +32,15 @@ enum user_result {
 };
 
 /*
- * Load the named program into a new address space and start it as a new task.
+ * Load a program from a file and start it as a new task. name is either a
+ * plain name ("ls", which means /bin/ls) or a path ("/home/tool").
  * args is the rest of the command line ("alpha beta"), split at spaces into
  * argv[1], argv[2], ... The program's name becomes argv[0].
  */
 enum user_result user_run(const char *name, const char *args, uint32_t *task_id);
+
+/* Read a program's file into memory (kmalloc, free it with kfree). 0 or a negative VFS error. */
+int user_read_program(const char *name, uint8_t **image, uint32_t *size);
 
 /* The sbrk system call: move the end of the running program's heap. Returns the old end, or -1. */
 uint32_t user_sbrk(int32_t increment);
@@ -44,10 +48,7 @@ uint32_t user_sbrk(int32_t increment);
 /* Is [ptr, ptr+len) entirely inside memory that the running user program may touch? */
 bool user_range_ok(uint32_t ptr, uint32_t len);
 
-/* For listing the available programs. Returns 0 past the end. */
-const char *user_program_name(uint32_t index);
-
-/* Find the ELF file of a program. */
-bool user_program_image(const char *name, const uint8_t **image, uint32_t *size);
+/* Copy a string out of user memory, safely. False if it is not all in user memory or too long. */
+bool user_copy_string(uint32_t ptr, char *dst, uint32_t max);
 
 #endif

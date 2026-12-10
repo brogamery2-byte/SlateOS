@@ -4,8 +4,8 @@
  * All of them are built on one formatting function, vformat, which does not
  * know where the text goes. It calls a small "put one character" function
  * that the caller provides: one version collects characters in a buffer and
- * sends them with a single write system call (printf), another stores them in
- * a string (snprintf).
+ * sends them with a single write system call (printf, fprintf), another stores
+ * them in a string (snprintf).
  */
 #include <stdio.h>
 #include <string.h>
@@ -118,15 +118,16 @@ static int vformat(put_fn put, void *ctx, const char *fmt, va_list ap) {
     return count;
 }
 
-/* ---- printf: collect output and send it with one write ---- */
+/* ---- printf and fprintf: collect output and send it with one write ---- */
 
 struct outbuf {
+    int fd;
     char data[512];
     int len;
 };
 
 static void out_flush(struct outbuf *o) {
-    if (o->len > 0) sys_write(o->data, (uint32_t)o->len);
+    if (o->len > 0) sys_write(o->fd, o->data, (uint32_t)o->len);
     o->len = 0;
 }
 
@@ -136,18 +137,31 @@ static void out_put(void *ctx, char c) {
     o->data[o->len++] = c;
 }
 
-int vprintf(const char *fmt, va_list ap) {
+int vfprintf(FILE *f, const char *fmt, va_list ap) {
     struct outbuf o;
+    o.fd = f->fd;
     o.len = 0;
     int n = vformat(out_put, &o, fmt, ap);
     out_flush(&o);   /* one write for a short line, so it can't be mixed with other programs' output */
     return n;
 }
 
+int fprintf(FILE *f, const char *fmt, ...) {
+    va_list ap;
+    va_start(ap, fmt);
+    int n = vfprintf(f, fmt, ap);
+    va_end(ap);
+    return n;
+}
+
+int vprintf(const char *fmt, va_list ap) {
+    return vfprintf(stdout, fmt, ap);
+}
+
 int printf(const char *fmt, ...) {
     va_list ap;
     va_start(ap, fmt);
-    int n = vprintf(fmt, ap);
+    int n = vfprintf(stdout, fmt, ap);
     va_end(ap);
     return n;
 }
@@ -193,7 +207,7 @@ int sprintf(char *buf, const char *fmt, ...) {
 
 int putchar(int c) {
     char ch = (char)c;
-    sys_write(&ch, 1);
+    sys_write(1, &ch, 1);
     return c;
 }
 
@@ -204,7 +218,7 @@ int puts(const char *s) {
     if (n > sizeof line - 1) n = sizeof line - 1;
     memcpy(line, s, n);
     line[n++] = '\n';
-    sys_write(line, (uint32_t)n);
+    sys_write(1, line, (uint32_t)n);
     return 0;
 }
 

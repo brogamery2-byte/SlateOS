@@ -1,12 +1,13 @@
 /*
- * SlateOS kernel - phase 2
+ * SlateOS kernel - phase 3
  *
  * Boots through Multiboot (GRUB, or QEMU -kernel), sets up its own GDT and
  * IDT, handles CPU exceptions, hardware interrupts and system calls, manages
  * memory (frames, paging, heap, see mem.c), runs several tasks at once with a
- * preemptive scheduler (see task.c), runs user programs in ring 3, loaded from
- * ELF files, each in an address space of its own (see user.c and elf.c), and
- * hosts a tiny built-in shell on a VGA text console plus a serial console.
+ * preemptive scheduler (see task.c), mounts a virtual file system (see vfs.c),
+ * runs user programs from files in ring 3, each in an address space of its own
+ * (see user.c and elf.c), and hosts a tiny built-in shell on a VGA text
+ * console plus a serial console.
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -18,11 +19,17 @@
 #include "task.h"
 #include "user.h"
 #include "elf.h"
+#include "vfs.h"
+#include "fsys.h"
 #include "syscall.h"
 
-#define SLATEOS_VERSION "0.0.8"
+#define SLATEOS_VERSION "0.0.9"
 #define MULTIBOOT_MAGIC 0x2BADB002u
 #define TIMER_HZ 100
+
+/* the initial ramdisk, from initrd.s */
+extern const uint8_t initrd_start[];
+extern const uint8_t initrd_end[];
 
 /* ---------- port I/O ---------- */
 
@@ -384,17 +391,36 @@ static void syscall_handler(struct regs *r) {
         task_exit();
         break;
     case SYS_WRITE: {
-        uint32_t ptr = r->ebx;
-        uint32_t len = r->ecx;
-        /* never trust a pointer from user mode */
-        if (len > 1024 || !user_range_ok(ptr, len)) {
-            r->eax = (uint32_t)-1;
-            break;
+        uint32_t fd = r->ebx;
+        uint32_t ptr = r->ecx;
+        uint32_t len = r->edx;
+        if (fd == 1 || fd == 2) {   /* the console */
+            /* never trust a pointer from user mode */
+            if (len > 1024 || !user_range_ok(ptr, len)) {
+                r->eax = (uint32_t)-1;
+                break;
+            }
+            for (uint32_t i = 0; i < len; i++) term_putc(((const char *)ptr)[i]);
+            r->eax = len;
+        } else {
+            r->eax = (uint32_t)fsys_call(SYS_WRITE, fd, ptr, len);
         }
-        for (uint32_t i = 0; i < len; i++) term_putc(((const char *)ptr)[i]);
-        r->eax = len;
         break;
     }
+    case SYS_READ:
+        if (r->ebx == 0) {   /* the keyboard: one character at a time */
+            if (r->edx == 0) {
+                r->eax = 0;
+            } else if (!user_range_ok(r->ecx, 1)) {
+                r->eax = (uint32_t)-1;
+            } else {
+                *(char *)r->ecx = (char)console_read_char();
+                r->eax = 1;
+            }
+        } else {
+            r->eax = (uint32_t)fsys_call(SYS_READ, r->ebx, r->ecx, r->edx);
+        }
+        break;
     case SYS_GETPID:
         r->eax = task_current()->id;
         break;
@@ -414,6 +440,15 @@ static void syscall_handler(struct regs *r) {
         break;
     case SYS_GETCHAR:
         r->eax = (uint32_t)console_read_char();
+        break;
+    case SYS_OPEN:
+    case SYS_CLOSE:
+    case SYS_LSEEK:
+    case SYS_STAT:
+    case SYS_READDIR:
+    case SYS_MKDIR:
+    case SYS_UNLINK:
+        r->eax = (uint32_t)fsys_call(r->eax, r->ebx, r->ecx, r->edx);
         break;
     default:
         r->eax = (uint32_t)-1;   /* unknown system call */
@@ -562,6 +597,7 @@ static void worker_entry(void *arg) {
 static uint32_t boot_magic;
 static const uint32_t *mbi;
 static bool mem_ready = false;
+static bool vfs_ready = false;
 
 static bool streq(const char *a, const char *b) {
     while (*a && *a == *b) {
@@ -654,16 +690,17 @@ static void cmd_help(void) {
     println("  ps            list tasks");
     println("  spawn WHAT    start a kernel task: worker or spin");
     println("  kill ID       stop a task");
-    println("  run NAME ...  run a user program and wait for it, with arguments");
-    println("  start NAME .. start a user program in the background");
+    println("  run NAME ...  run a program and wait for it, with arguments");
+    println("  start NAME .. start a program in the background (or end a line with &)");
     println("  elfinfo NAME  show the ELF header and segments of a program");
-    println("  toolbox       list Slate Toolbox tools (planned)");
     println("  clear         clear the screen");
     println("  crash         trigger a CPU exception on purpose");
     println("  pagefault     read from address 0 (page fault)");
     println("  reboot        restart the machine");
     println("  halt          stop the CPU");
-    println("Programs: hello evil counter libctest echo calc. Try: run echo hi there, or run calc");
+    println("Any other word runs the program with that name from /bin. Try:");
+    println("  ls /     ls /bin     cat /etc/motd     wc /README.txt     calc");
+    println("  write /tmp/a.txt hello     cat /tmp/a.txt     cp /etc/motd /tmp/m     rm /tmp/m");
 }
 
 static void cmd_uptime(void) {
@@ -746,8 +783,10 @@ static void cmd_kill(const char *arg) {
     else println("No such task, or it can't be stopped (the shell and idle are protected).");
 }
 
+/* The names of the programs in /bin. */
 static void list_programs(void) {
-    for (uint32_t i = 0; user_program_name(i); i++) kprintf("  %s\n", user_program_name(i));
+    struct vfs_dirent d;
+    for (uint32_t i = 0; vfs_readdir("/bin", i, &d) == 1; i++) kprintf("  %s\n", d.name);
 }
 
 static void report_user_error(enum user_result res) {
@@ -784,7 +823,7 @@ static void cmd_run(const char *line) {
         return;
     }
     if (!*line) {
-        println("Usage: run NAME [ARGUMENTS]. Programs:");
+        println("Usage: run NAME [ARGUMENTS]. Programs in /bin:");
         list_programs();
         return;
     }
@@ -800,7 +839,7 @@ static void cmd_start(const char *line) {
         return;
     }
     if (!*line) {
-        println("Usage: start NAME [ARGUMENTS] (runs in the background). Programs:");
+        println("Usage: start NAME [ARGUMENTS] (runs in the background). Programs in /bin:");
         list_programs();
         return;
     }
@@ -814,32 +853,86 @@ static void cmd_start(const char *line) {
     else report_user_error(res);
 }
 
+/*
+ * A word that is not a built-in command is the name of a program in /bin.
+ * A trailing & runs it in the background. Returns false if there is no such program.
+ */
+static bool try_run_program(const char *name, const char *args) {
+    if (!sched_ok) return false;
+
+    char arg_buf[96];
+    uint32_t n = 0;
+    while (args[n] && n < sizeof arg_buf - 1) {
+        arg_buf[n] = args[n];
+        n++;
+    }
+    arg_buf[n] = 0;
+
+    while (n > 0 && arg_buf[n - 1] == ' ') arg_buf[--n] = 0;
+    bool background = false;
+    if (n > 0 && arg_buf[n - 1] == '&') {
+        background = true;
+        arg_buf[--n] = 0;
+        while (n > 0 && arg_buf[n - 1] == ' ') arg_buf[--n] = 0;
+    }
+
+    uint32_t id = TASK_INVALID;
+    task_reap();
+    enum user_result res = user_run(name, arg_buf, &id);
+    if (res == USER_NO_SUCH_PROGRAM) return false;
+    if (res != USER_OK) {
+        report_user_error(res);
+        return true;
+    }
+
+    if (background) {
+        kprintf("[started %s as task %u]\n", name, id);
+    } else {
+        while (task_alive(id)) __asm__ volatile("hlt");
+        task_reap();
+    }
+    return true;
+}
+
 /* Show what the ELF loader sees in a program's file. */
 static void cmd_elfinfo(const char *name) {
     if (!*name) {
-        println("Usage: elfinfo NAME. Programs:");
+        println("Usage: elfinfo NAME. Programs in /bin:");
         list_programs();
         return;
     }
-    const uint8_t *image;
-    uint32_t size;
-    if (!user_program_image(name, &image, &size)) {
-        println("No such program. Run 'run' without a name to see the list.");
+    if (!vfs_ready) {
+        println("The file system is not available.");
         return;
     }
+
+    uint8_t *image = 0;
+    uint32_t size = 0;
+    uint32_t f = irq_save();   /* reading a file uses the heap */
+    int r = user_read_program(name, &image, &size);
+    irq_restore(f);
+    if (r < 0) {
+        kprintf("Cannot read %s: %s\n", name, vfs_strerror(r));
+        return;
+    }
+
     if (!elf_check(image, size)) {
         println("Not a valid ELF executable for SlateOS.");
-        return;
+    } else {
+        const struct elf32_header *h = (const struct elf32_header *)image;
+        kprintf("%s: %u bytes, 32-bit ELF executable for i386\n", name, size);
+        kprintf("  entry point %p, %u program headers\n", h->entry, (uint32_t)h->phnum);
+        for (uint32_t i = 0; i < h->phnum; i++) {
+            const struct elf32_phdr *p =
+                (const struct elf32_phdr *)(image + h->phoff + i * (uint32_t)h->phentsize);
+            kprintf("  header %u: %s, address %p, %u bytes in file, %u bytes in memory\n", i,
+                    p->type == PT_LOAD ? "LOAD" : "other", p->vaddr, p->filesz, p->memsz);
+        }
     }
-    const struct elf32_header *h = (const struct elf32_header *)image;
-    kprintf("%s: %u bytes, 32-bit ELF executable for i386\n", name, size);
-    kprintf("  entry point %p, %u program headers\n", h->entry, (uint32_t)h->phnum);
-    for (uint32_t i = 0; i < h->phnum; i++) {
-        const struct elf32_phdr *p =
-            (const struct elf32_phdr *)(image + h->phoff + i * (uint32_t)h->phentsize);
-        kprintf("  header %u: %s, address %p, %u bytes in file, %u bytes in memory\n", i,
-                p->type == PT_LOAD ? "LOAD" : "other", p->vaddr, p->filesz, p->memsz);
-    }
+
+    f = irq_save();
+    kfree(image);
+    irq_restore(f);
 }
 
 static void cmd_pagefault(void) {
@@ -847,12 +940,6 @@ static void cmd_pagefault(void) {
     volatile uint32_t *p = (volatile uint32_t *)addr;
     uint32_t v = *p;
     (void)v;
-}
-
-static void cmd_toolbox(void) {
-    println("Slate Toolbox - planned tools (not implemented yet):");
-    println("  zip  unzip  find  ...");
-    println("These come next, as user programs built with the C library.");
 }
 
 static void cmd_reboot(void) {
@@ -894,12 +981,12 @@ static void shell_exec(char *line) {
     else if (streq(line, "run")) cmd_run(args);
     else if (streq(line, "start")) cmd_start(args);
     else if (streq(line, "elfinfo")) cmd_elfinfo(args);
-    else if (streq(line, "toolbox")) cmd_toolbox();
     else if (streq(line, "clear")) term_clear();
     else if (streq(line, "crash")) __asm__ volatile("ud2");   /* invalid opcode exception */
     else if (streq(line, "pagefault")) cmd_pagefault();
     else if (streq(line, "reboot")) cmd_reboot();
     else if (streq(line, "halt")) cmd_halt();
+    else if (try_run_program(line, args)) { /* it was a program, and has run */ }
     else {
         color = C_RED;
         term_write("Unknown command: ");
@@ -959,6 +1046,32 @@ static void memory_init(void) {
     mem_ready = true;
 }
 
+static void filesystem_init(void) {
+    if (!mem_ready) {
+        fail("file system (needs the memory manager)");
+        return;
+    }
+    uint32_t initrd_size = (uint32_t)(initrd_end - initrd_start);
+    if (!vfs_init(initrd_start, initrd_size)) {
+        fail("initrd (not a valid tar archive)");
+        return;
+    }
+    ok_prefix();
+    kprintf("initrd mounted at / (%u entries, %u KiB), ramfs mounted at /tmp\n",
+            vfs_file_count(), initrd_size / 1024);
+
+    /* the self-test uses the heap, which is not safe against task switches yet */
+    uint32_t f = irq_save();
+    bool passed = vfs_selftest();
+    irq_restore(f);
+    if (!passed) {
+        fail("VFS self-test");
+        return;
+    }
+    ok("VFS self-test passed (paths, read-only initrd, writable ramfs, no leaks)");
+    vfs_ready = true;
+}
+
 /* Start two busy tasks and check that both of them get to run while we wait. */
 static bool scheduler_selftest(void) {
     uint32_t a = task_create("test-a", spin_entry, 0);
@@ -1015,17 +1128,17 @@ static void wr32(uint8_t *p, uint32_t v) {
  * written by anybody, so a bad file must never get through.
  */
 static bool elf_selftest(void) {
-    const uint8_t *image;
-    uint32_t size;
-    if (!user_program_image("hello", &image, &size) || !elf_check(image, size)) return false;
+    uint8_t *copy = 0;
+    uint32_t size = 0;
+    if (user_read_program("hello", &copy, &size) < 0) return false;   /* the file is a fresh copy we may change */
+    if (!elf_check(copy, size)) {
+        kfree(copy);
+        return false;
+    }
 
-    uint8_t *copy = kmalloc(size);
-    if (!copy) return false;
-    for (uint32_t i = 0; i < size; i++) copy[i] = image[i];
-
-    /* find the first LOAD segment's program header in the copy */
-    uint32_t phoff = rd32(copy + 28);                       /* e_phoff */
-    uint32_t phnum = (uint32_t)copy[44] | ((uint32_t)copy[45] << 8);   /* e_phnum */
+    /* find the first LOAD segment's program header */
+    uint32_t phoff = rd32(copy + 28);                                   /* e_phoff */
+    uint32_t phnum = (uint32_t)copy[44] | ((uint32_t)copy[45] << 8);    /* e_phnum */
     uint32_t load = 0;
     for (uint32_t i = 0; i < phnum; i++) {
         if (rd32(copy + phoff + i * 32) == PT_LOAD) {
@@ -1038,21 +1151,24 @@ static bool elf_selftest(void) {
         return false;
     }
 
+    uint8_t orig_magic = copy[1];
+    uint8_t orig_machine = copy[18];
+    uint32_t orig_vaddr = rd32(copy + load + 8);
     bool ok = true;
 
     copy[1] = 'X';                                   /* wrong magic number */
     if (elf_check(copy, size)) ok = false;
-    copy[1] = image[1];
+    copy[1] = orig_magic;
 
     if (elf_check(copy, 40)) ok = false;             /* file cut off inside the header */
 
     copy[18] = 0x28;                                 /* wrong kind of CPU (ARM) */
     if (elf_check(copy, size)) ok = false;
-    copy[18] = image[18];
+    copy[18] = orig_machine;
 
     wr32(copy + load + 8, 0x00100000u);              /* a segment that wants to be loaded over kernel memory */
     if (elf_check(copy, size)) ok = false;
-    wr32(copy + load + 8, rd32(image + load + 8));
+    wr32(copy + load + 8, orig_vaddr);
 
     if (!elf_check(copy, size)) ok = false;          /* everything put back: valid again */
 
@@ -1066,6 +1182,7 @@ static bool elf_selftest(void) {
  *   evil      tries to read kernel memory and must be stopped by the CPU
  *   counter   twice at the same time: two processes, each in its own address space
  *   libctest  checks the C library, with two command line arguments
+ *   filetest  checks the file system calls and the file part of the C library
  * Afterwards no memory may be left over.
  */
 static bool usermode_selftest(void) {
@@ -1093,12 +1210,17 @@ static bool usermode_selftest(void) {
     if (run_program("libctest", "alpha beta") != USER_OK) return false;
     if (user_last_exit != 0) return false;
 
+    /* files: open, read, write, directories, seek */
+    user_last_exit = -1;
+    if (run_program("filetest", "") != USER_OK) return false;
+    if (user_last_exit != 0) return false;
+
     return pmm_free_frames() == free_before;   /* nothing leaked */
 }
 
 static void usermode_start(void) {
-    if (!mem_ready) {
-        fail("ELF loader (needs the memory manager)");
+    if (!vfs_ready) {
+        fail("ELF loader (needs the file system)");
         return;
     }
     /* the heap is not safe against task switches yet, so keep interrupts off while testing */
@@ -1119,7 +1241,7 @@ static void usermode_start(void) {
         fail("user-mode self-test");
         return;
     }
-    ok("user-mode self-test passed (ring 3, system calls, separate address spaces, C library)");
+    ok("user-mode self-test passed (programs from /bin, system calls, address spaces, C library, files)");
 }
 
 void kernel_main(uint32_t magic, uint32_t mbi_addr) {
@@ -1157,6 +1279,7 @@ void kernel_main(uint32_t magic, uint32_t mbi_addr) {
     ok("keyboard is interrupt-driven");
 
     memory_init();
+    filesystem_init();
     scheduler_start();
     usermode_start();
 
