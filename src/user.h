@@ -4,10 +4,20 @@
 #include <stdint.h>
 #include <stdbool.h>
 
-/* Where user programs live. Every process has this same layout, in its own address space. */
-#define USER_BASE           0x40000000u   /* programs are linked to start here */
-#define USER_STACK_TOP      0x40100000u   /* the stack grows down from here */
+/*
+ * The layout of a user process. Every process has this same layout, in its own address space.
+ *
+ *   0x40000000  the program: code, data and bss (an ELF executable, linked to start here)
+ *   ..........  (unmapped gap, then a guard page)
+ *   0x40100000  top of the stack, which grows down (16 KiB)
+ *   0x40200000  the heap, which grows up through the sbrk system call (up to 6 MiB)
+ *   0x40800000  end of user memory
+ */
+#define USER_BASE           0x40000000u
+#define USER_STACK_TOP      0x40100000u
 #define USER_STACK_PAGES    4u
+#define USER_HEAP_BASE      0x40200000u
+#define USER_HEAP_LIMIT     0x40800000u
 
 /* A program's code, data and bss must end below this address. The page just
    under the stack is left unmapped on purpose: running off the end of the
@@ -21,8 +31,15 @@ enum user_result {
     USER_NO_MEMORY
 };
 
-/* Load the named program into a new address space and start it as a new task. */
-enum user_result user_run(const char *name, uint32_t *task_id);
+/*
+ * Load the named program into a new address space and start it as a new task.
+ * args is the rest of the command line ("alpha beta"), split at spaces into
+ * argv[1], argv[2], ... The program's name becomes argv[0].
+ */
+enum user_result user_run(const char *name, const char *args, uint32_t *task_id);
+
+/* The sbrk system call: move the end of the running program's heap. Returns the old end, or -1. */
+uint32_t user_sbrk(int32_t increment);
 
 /* Is [ptr, ptr+len) entirely inside memory that the running user program may touch? */
 bool user_range_ok(uint32_t ptr, uint32_t len);

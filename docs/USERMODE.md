@@ -1,6 +1,6 @@
 # How user mode and system calls work (phase 2, part 2)
 
-This page explains how SlateOS runs programs with limited rights. Read [PROCESSES.md](PROCESSES.md) first. The code is in `src/gdt.c`, `src/user.c`, `src/switch.s` and `src/interrupt.s`, and the programs themselves are in `user/`. How each program gets private memory is covered in [ADDRESS_SPACES.md](ADDRESS_SPACES.md), and how program files are loaded in [ELF.md](ELF.md).
+This page explains how SlateOS runs programs with limited rights. Read [PROCESSES.md](PROCESSES.md) first. The code is in `src/gdt.c`, `src/user.c`, `src/switch.s` and `src/interrupt.s`, and the programs themselves are in `user/`. How each program gets private memory is covered in [ADDRESS_SPACES.md](ADDRESS_SPACES.md), how program files are loaded in [ELF.md](ELF.md), and the C library programs use in [LIBC.md](LIBC.md).
 
 ## Why user mode?
 
@@ -39,7 +39,7 @@ The TSS has many fields from the days of hardware task switching. We use only `s
 
 The CPU only lowers its privilege through `iret`. So `enter_user_mode` fakes an interrupt return: it pushes the five values an interrupt would have saved (`ss`, `esp`, `eflags`, `cs`, `eip`) using user values, then runs `iret`. The CPU "returns" to the program's first instruction in ring 3, with its stack in user memory.
 
-Every user program runs in a task of its own. The task starts as a normal kernel thread (`user_task_entry`) and its first act is to jump to ring 3, at the entry point the ELF file gave.
+Every user program runs in a task of its own. The task starts as a normal kernel thread (`user_task_entry`) and its first act is to jump to ring 3, at the entry point the ELF file gave and with the stack pointer that has the program's arguments on it.
 
 ### 4. Leaving ring 3: system calls
 
@@ -65,6 +65,8 @@ The calls so far (`src/syscall.h`):
 | 3 | `sleep(ms)` | sleeps |
 | 4 | `uptime()` | milliseconds since boot |
 | 5 | `yield()` | gives up the time slice |
+| 6 | `sbrk(n)` | moves the end of the program's heap |
+| 7 | `getchar()` | waits for a key and returns it |
 
 The kernel side is `syscall_handler` in `kernel.c`: a `switch` on `eax`.
 
@@ -78,7 +80,7 @@ This habit is one of the most important rules of kernel programming: everything 
 
 Every page table entry has a **user/supervisor** bit. If it is clear, only ring 0 can use the page. The kernel's identity mapping of RAM has it clear, so a user program can't read or write kernel memory. The user flag has to be set in the page directory entry as well as in the page table entry.
 
-User programs live at `0x40000000` (code and data), with a 16 KiB stack ending at `0x40100000`. Each process has its own address space, so every program can use these same addresses without seeing the others. `user_run` creates the address space, lets the ELF loader fill it with the program, and adds a stack, all with `PAGE_USER`. When the program ends, `aspace_destroy` returns all of its frames. The boot self-test checks that nothing leaks. See [ADDRESS_SPACES.md](ADDRESS_SPACES.md) for the details.
+User programs live at `0x40000000` (code and data), with a 16 KiB stack ending at `0x40100000` and a heap starting at `0x40200000`. Each process has its own address space, so every program can use these same addresses without seeing the others. `user_run` creates the address space, lets the ELF loader fill it with the program, and adds a stack, all with `PAGE_USER`. When the program ends, `aspace_destroy` returns all of its frames. The boot self-test checks that nothing leaks. See [ADDRESS_SPACES.md](ADDRESS_SPACES.md) for the details.
 
 ### 7. Exceptions in user mode
 
@@ -102,21 +104,19 @@ The fault is a **protection violation** because the kernel page exists but is no
 
 ## How the programs are built
 
-User programs are ordinary C files in `user/`, but they are not part of the kernel's code:
+User programs are ordinary C files in `user/`, written with the C library, but they are not part of the kernel's code:
 
-1. `gcc` compiles `user/hello.c` and links it with `user/user.ld`, which places everything starting at `0x40000000`, with `_start` first
+1. `gcc` compiles `user/hello.c` and links it with the startup code and the C library, using `user/user.ld`, which places everything starting at `0x40000000`
 2. `strip` removes the symbols, leaving an ELF executable (`build/hello.elf`)
 3. `src/userprog.s` embeds the file in the kernel with `.incbin`
 4. `user_run` hands it to the ELF loader when you type `run hello`
 
-The small helper library `user/usys.h` wraps the system calls so a program can call `sys_write(...)` instead of writing inline assembly each time.
-
-Rules for now: there is no C library, and the program must start at `_start`. Global variables work, with or without a starting value.
+A program is a normal C file with a `main`. See [LIBC.md](LIBC.md) for what you can use, and how to add a program.
 
 ## Limitations
 
 - The ELF files are embedded in the kernel. They will be loaded from files once there is a filesystem
-- The system calls are few, and there is no way to read the keyboard from a user program yet
+- There are no files for programs to read or write yet, and no `fork`, `exec` or `wait`
 
 ## Try it
 
@@ -124,6 +124,8 @@ Rules for now: there is no C library, and the program must start at `_start`. Gl
 run            list the programs
 run hello      a normal program: prints, sleeps, exits
 run evil       tries to read kernel memory and gets stopped
+run echo a b   a program with arguments
+run calc       an interactive program (type quit to leave)
 start counter  start a program in the background (twice, to see two processes)
 elfinfo hello  show the program's ELF header
 spawn spin     start a busy task, then run hello: both run together
@@ -131,16 +133,14 @@ spawn spin     start a busy task, then run hello: both run together
 
 ## Exercises
 
-1. Write `user/count.c` that prints the numbers 1 to 5, one per second. Add it to `USER_PROGS` in the Makefile, and to the table in `user.c` and `userprog.s`.
+1. Write `user/count.c` that prints the numbers 1 to 5, one per second. Add it as described in LIBC.md.
 2. Make `evil` do something else wrong: run the instruction `cli` (privileged), or write to address 0. What exception does each cause?
 3. Add a system call `SYS_TICKS` that returns the raw tick count, and use it from a program.
 4. Try a bad pointer: make a program call `sys_write((const char *)0x100000, 10)`. What does the kernel return, and why does it not crash?
 5. Make `hello` print its own stack address. Is it near `0x40100000`?
-6. Harder: add `SYS_GETCHAR` so a program can read a key. You will need a way for a task to wait for the keyboard.
+6. Harder: add a `SYS_KILL` system call so a program can stop another one.
 
 ## What comes next
 
-- **A small C library** with `printf`, `malloc` and friends, written on top of system calls
-- **A filesystem**, so programs are loaded from files
-
-Then the Slate Toolbox tools can become user programs.
+- **A filesystem**, so programs can read and write files, and be loaded from files
+- **The Slate Toolbox**, as programs built on the C library

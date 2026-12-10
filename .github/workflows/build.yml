@@ -26,15 +26,16 @@ jobs:
         run: |
           file build/hello.elf
           readelf -h -l build/hello.elf
+          ls -l build/*.elf
 
       - name: Check Multiboot header
         run: grub-file --is-x86-multiboot build/slateos.bin
 
       - name: Boot the kernel in QEMU and check the boot log
         run: |
-          timeout 25 qemu-system-i386 -m 128M -kernel build/slateos.bin -display none -serial file:serial.log || true
+          timeout 30 qemu-system-i386 -m 128M -kernel build/slateos.bin -display none -serial file:serial.log || true
           cat serial.log
-          grep -q "SlateOS 0.0.7" serial.log
+          grep -q "SlateOS 0.0.8" serial.log
           grep -q "GDT and TSS loaded" serial.log
           grep -q "IDT loaded" serial.log
           grep -q "timer is ticking" serial.log
@@ -49,9 +50,17 @@ jobs:
           grep -q "bss section is zeroed" serial.log
           grep -q "hello exited with code 0" serial.log
           grep -q "evil crashed" serial.log
+          grep -q "libctest exited with code 0" serial.log
+          grep -q "libc self-test passed" serial.log
           grep -q "user-mode self-test passed" serial.log
           if grep -q "FAIL" serial.log; then exit 1; fi
           if grep -q "KERNEL PANIC" serial.log; then exit 1; fi
+
+      - name: Check that the command line arguments arrived
+        run: |
+          grep -q "argv\[0\] = 'libctest'" serial.log
+          grep -q "argv\[1\] = 'alpha'" serial.log
+          grep -q "argv\[2\] = 'beta'" serial.log
 
       - name: Check that processes are isolated from each other
         run: |
@@ -70,9 +79,9 @@ jobs:
       - name: Boot the ISO in QEMU and check the boot log
         run: |
           ls -l build/slateos.iso
-          timeout 35 qemu-system-i386 -m 128M -cdrom build/slateos.iso -boot d -display none -serial file:serial-iso.log || true
+          timeout 40 qemu-system-i386 -m 128M -cdrom build/slateos.iso -boot d -display none -serial file:serial-iso.log || true
           cat serial-iso.log
-          grep -q "SlateOS 0.0.7" serial-iso.log
+          grep -q "SlateOS 0.0.8" serial-iso.log
           grep -q "user-mode self-test passed" serial-iso.log
 
       - name: Checksums

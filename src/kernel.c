@@ -20,7 +20,7 @@
 #include "elf.h"
 #include "syscall.h"
 
-#define SLATEOS_VERSION "0.0.7"
+#define SLATEOS_VERSION "0.0.8"
 #define MULTIBOOT_MAGIC 0x2BADB002u
 #define TIMER_HZ 100
 
@@ -332,6 +332,8 @@ static volatile uint32_t syscall_count = 0;   /* how many system calls were made
 static volatile uint32_t user_crashes = 0;    /* how many user programs the CPU stopped */
 static volatile int user_last_exit = -1;      /* exit code of the last user program that exited */
 
+static int console_read_char(void);           /* defined with the keyboard code below */
+
 static void kernel_panic(struct regs *r) {
     color = C_RED;
     println("");
@@ -406,6 +408,12 @@ static void syscall_handler(struct regs *r) {
     case SYS_YIELD:
         task_yield();
         r->eax = 0;
+        break;
+    case SYS_SBRK:
+        r->eax = user_sbrk((int32_t)r->ebx);
+        break;
+    case SYS_GETCHAR:
+        r->eax = (uint32_t)console_read_char();
         break;
     default:
         r->eax = (uint32_t)-1;   /* unknown system call */
@@ -507,6 +515,29 @@ static char getc_blocking(void) {
     }
 }
 
+/*
+ * The same for a user program (the getchar system call). It checks 100 times a
+ * second and sleeps in between, so every other task keeps running while it waits.
+ */
+static int console_read_char(void) {
+    for (;;) {
+        if (kbd_tail != kbd_head) {
+            char c = kbd_buf[kbd_tail];
+            kbd_tail = (kbd_tail + 1) % KBD_BUF_SIZE;
+            return (unsigned char)c;
+        }
+
+        int s = serial_getc_nb();
+        if (s >= 0) {
+            if (s == 13) return 10;
+            if (s == 127) return 8;
+            return s;
+        }
+
+        task_sleep(10);
+    }
+}
+
 /* ---------- tasks used by the shell and the self-test ---------- */
 
 static bool sched_ok = false;
@@ -557,6 +588,18 @@ static bool parse_uint(const char *s, uint32_t *out) {
     return true;
 }
 
+/* Copy the first word of s into word, and return the rest of s with the spaces in front of it skipped. */
+static const char *split_word(const char *s, char *word, uint32_t max) {
+    uint32_t n = 0;
+    while (*s && *s != ' ') {
+        if (n + 1 < max) word[n++] = *s;
+        s++;
+    }
+    word[n] = 0;
+    while (*s == ' ') s++;
+    return s;
+}
+
 static uint32_t digits(uint32_t v) {
     uint32_t n = 1;
     while (v >= 10) {
@@ -601,25 +644,26 @@ static void readline(char *buf, size_t max) {
 
 static void cmd_help(void) {
     println("SlateOS shell - built-in commands:");
-    println("  help         show this list");
-    println("  version      show the SlateOS version");
-    println("  about        what SlateOS is");
-    println("  echo ...     print text");
-    println("  uptime       time since boot, from the timer");
-    println("  mem          memory and heap usage");
-    println("  memtest      run the memory self-test again");
-    println("  ps           list tasks");
-    println("  spawn WHAT   start a kernel task: worker or spin");
-    println("  kill ID      stop a task");
-    println("  run NAME     run a user program and wait: hello, evil, counter");
-    println("  start NAME   start a user program in the background");
-    println("  elfinfo NAME show the ELF header and segments of a program");
-    println("  toolbox      list Slate Toolbox tools (planned)");
-    println("  clear        clear the screen");
-    println("  crash        trigger a CPU exception on purpose");
-    println("  pagefault    read from address 0 (page fault)");
-    println("  reboot       restart the machine");
-    println("  halt         stop the CPU");
+    println("  help          show this list");
+    println("  version       show the SlateOS version");
+    println("  about         what SlateOS is");
+    println("  echo ...      print text");
+    println("  uptime        time since boot, from the timer");
+    println("  mem           memory and heap usage");
+    println("  memtest       run the memory self-test again");
+    println("  ps            list tasks");
+    println("  spawn WHAT    start a kernel task: worker or spin");
+    println("  kill ID       stop a task");
+    println("  run NAME ...  run a user program and wait for it, with arguments");
+    println("  start NAME .. start a user program in the background");
+    println("  elfinfo NAME  show the ELF header and segments of a program");
+    println("  toolbox       list Slate Toolbox tools (planned)");
+    println("  clear         clear the screen");
+    println("  crash         trigger a CPU exception on purpose");
+    println("  pagefault     read from address 0 (page fault)");
+    println("  reboot        restart the machine");
+    println("  halt          stop the CPU");
+    println("Programs: hello evil counter libctest echo calc. Try: run echo hi there, or run calc");
 }
 
 static void cmd_uptime(void) {
@@ -722,11 +766,11 @@ static void report_user_error(enum user_result res) {
     }
 }
 
-/* Start a user program and wait until it has finished. */
-static enum user_result run_program(const char *name) {
+/* Start a user program with arguments and wait until it has finished. */
+static enum user_result run_program(const char *name, const char *args) {
     uint32_t id = TASK_INVALID;
     task_reap();   /* free the memory of any earlier program first */
-    enum user_result res = user_run(name, &id);
+    enum user_result res = user_run(name, args, &id);
     if (res != USER_OK) return res;
 
     while (task_alive(id)) __asm__ volatile("hlt");
@@ -734,33 +778,38 @@ static enum user_result run_program(const char *name) {
     return USER_OK;
 }
 
-static void cmd_run(const char *name) {
+static void cmd_run(const char *line) {
     if (!sched_ok) {
         println("The scheduler is not running.");
         return;
     }
-    if (!*name) {
-        println("Usage: run NAME. Programs:");
+    if (!*line) {
+        println("Usage: run NAME [ARGUMENTS]. Programs:");
         list_programs();
         return;
     }
-    report_user_error(run_program(name));
+    char name[32];
+    const char *args = split_word(line, name, sizeof name);
+    report_user_error(run_program(name, args));
 }
 
 /* Start a user program and come back right away. */
-static void cmd_start(const char *name) {
+static void cmd_start(const char *line) {
     if (!sched_ok) {
         println("The scheduler is not running.");
         return;
     }
-    if (!*name) {
-        println("Usage: start NAME (runs in the background). Programs:");
+    if (!*line) {
+        println("Usage: start NAME [ARGUMENTS] (runs in the background). Programs:");
         list_programs();
         return;
     }
+    char name[32];
+    const char *args = split_word(line, name, sizeof name);
+
     uint32_t id = TASK_INVALID;
     task_reap();
-    enum user_result res = user_run(name, &id);
+    enum user_result res = user_run(name, args, &id);
     if (res == USER_OK) kprintf("Started %s as task %u. It runs in the background, see 'ps'.\n", name, id);
     else report_user_error(res);
 }
@@ -803,7 +852,7 @@ static void cmd_pagefault(void) {
 static void cmd_toolbox(void) {
     println("Slate Toolbox - planned tools (not implemented yet):");
     println("  zip  unzip  find  ...");
-    println("These arrive in phase 4, once SlateOS can run user programs.");
+    println("These come next, as user programs built with the C library.");
 }
 
 static void cmd_reboot(void) {
@@ -1013,9 +1062,10 @@ static bool elf_selftest(void) {
 
 /*
  * Run the user programs.
- *   hello    must exit normally and make system calls
- *   evil     tries to read kernel memory and must be stopped by the CPU
- *   counter  twice at the same time: two processes, each in its own address space
+ *   hello     must exit normally and make system calls
+ *   evil      tries to read kernel memory and must be stopped by the CPU
+ *   counter   twice at the same time: two processes, each in its own address space
+ *   libctest  checks the C library, with two command line arguments
  * Afterwards no memory may be left over.
  */
 static bool usermode_selftest(void) {
@@ -1023,20 +1073,25 @@ static bool usermode_selftest(void) {
 
     uint32_t calls_before = syscall_count;
     user_last_exit = -1;
-    if (run_program("hello") != USER_OK) return false;
+    if (run_program("hello", "") != USER_OK) return false;
     if (user_last_exit != 0 || syscall_count == calls_before) return false;
 
     uint32_t crashes_before = user_crashes;
-    if (run_program("evil") != USER_OK) return false;
+    if (run_program("evil", "") != USER_OK) return false;
     if (user_crashes != crashes_before + 1) return false;
 
     /* two copies of one program at once; the CI checks their output for isolation */
     uint32_t a = TASK_INVALID, b = TASK_INVALID;
     task_reap();
-    if (user_run("counter", &a) != USER_OK) return false;
-    if (user_run("counter", &b) != USER_OK) return false;
+    if (user_run("counter", "", &a) != USER_OK) return false;
+    if (user_run("counter", "", &b) != USER_OK) return false;
     while (task_alive(a) || task_alive(b)) __asm__ volatile("hlt");
     task_reap();
+
+    /* the C library: arguments, strings, printf, malloc through sbrk */
+    user_last_exit = -1;
+    if (run_program("libctest", "alpha beta") != USER_OK) return false;
+    if (user_last_exit != 0) return false;
 
     return pmm_free_frames() == free_before;   /* nothing leaked */
 }
@@ -1064,7 +1119,7 @@ static void usermode_start(void) {
         fail("user-mode self-test");
         return;
     }
-    ok("user-mode self-test passed (ring 3, system calls, separate address spaces)");
+    ok("user-mode self-test passed (ring 3, system calls, separate address spaces, C library)");
 }
 
 void kernel_main(uint32_t magic, uint32_t mbi_addr) {

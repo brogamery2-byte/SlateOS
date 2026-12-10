@@ -28,6 +28,9 @@ struct task {
     uint32_t work;         /* a counter tasks can use to show progress */
     bool user;             /* runs a user program (ring 3) and owns an address space */
     uint32_t pagedir;      /* its address space (page directory); 0 = the kernel's own */
+    uint32_t user_entry;   /* user programs: the address to start running at */
+    uint32_t user_sp;      /* user programs: the stack pointer to start with */
+    uint32_t brk;          /* user programs: the current end of the heap */
 };
 
 typedef void (*task_entry_t)(void *arg);
@@ -36,8 +39,13 @@ void sched_init(void);                 /* turns the running code into task 0 and
 void sched_tick(uint32_t now);         /* called by the timer interrupt */
 
 uint32_t task_create(const char *name, task_entry_t entry, void *arg);   /* id, or TASK_INVALID */
-/* Same, for a user program. The task takes over the address space and frees it when it is cleaned up. */
-uint32_t task_create_user(const char *name, task_entry_t entry, void *arg, uint32_t pagedir);
+/*
+ * Same, for a user program. The task takes over the address space and frees it
+ * when it is cleaned up. user_entry, user_sp and brk say where the program
+ * starts, what its stack pointer is and where its heap begins.
+ */
+uint32_t task_create_user(const char *name, task_entry_t entry, void *arg, uint32_t pagedir,
+                          uint32_t user_entry, uint32_t user_sp, uint32_t brk);
 void task_yield(void);                 /* give up the rest of this time slice */
 void task_sleep(uint32_t ms);
 void task_exit(void);

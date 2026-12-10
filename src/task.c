@@ -100,7 +100,8 @@ void sched_tick(uint32_t now) {
     schedule();   /* preempt: every tick the next task gets the CPU */
 }
 
-static uint32_t create(const char *name, task_entry_t entry, void *arg, bool user, uint32_t pagedir) {
+static uint32_t create(const char *name, task_entry_t entry, void *arg, bool user, uint32_t pagedir,
+                       uint32_t user_entry, uint32_t user_sp, uint32_t brk) {
     uint32_t f = irq_save();   /* the task table and the heap must not change under us */
 
     struct task *t = 0;
@@ -124,6 +125,9 @@ static uint32_t create(const char *name, task_entry_t entry, void *arg, bool use
     t->work = 0;
     t->user = user;
     t->pagedir = user ? pagedir : 0;
+    t->user_entry = user_entry;
+    t->user_sp = user_sp;
+    t->brk = brk;
 
     /*
      * Build the stack the way switch_context expects to find it, so that
@@ -147,11 +151,12 @@ static uint32_t create(const char *name, task_entry_t entry, void *arg, bool use
 }
 
 uint32_t task_create(const char *name, task_entry_t entry, void *arg) {
-    return create(name, entry, arg, false, 0);
+    return create(name, entry, arg, false, 0, 0, 0, 0);
 }
 
-uint32_t task_create_user(const char *name, task_entry_t entry, void *arg, uint32_t pagedir) {
-    return create(name, entry, arg, true, pagedir);
+uint32_t task_create_user(const char *name, task_entry_t entry, void *arg, uint32_t pagedir,
+                          uint32_t user_entry, uint32_t user_sp, uint32_t brk) {
+    return create(name, entry, arg, true, pagedir, user_entry, user_sp, brk);
 }
 
 void task_yield(void) {

@@ -4,30 +4,19 @@
  * address, yet each counts 101 to 105 by itself, because each process has
  * its own memory.
  */
+#include <stdio.h>
 #include <stdint.h>
-#include "usys.h"
+#include <slateos.h>
 
-static volatile uint32_t counter = 100;   /* a global with a starting value, so it ends up in the program image */
+static volatile uint32_t counter = 100;
 
-void __attribute__((section(".text.start"), noreturn)) _start(void) {
-    uint32_t pid = (uint32_t)sys_getpid();
+int main(void) {
+    int pid = getpid();
 
     for (int step = 0; step < 5; step++) {
         counter++;
-
-        char line[80];
-        uint32_t n = 0;
-        buf_puts(line, &n, "[pid ");
-        buf_num(line, &n, pid);
-        buf_puts(line, &n, "] counter at ");
-        buf_hex(line, &n, (uint32_t)&counter);
-        buf_puts(line, &n, " = ");
-        buf_num(line, &n, counter);
-        buf_puts(line, &n, "\n");
-        sys_write(line, n);
-
-        sys_sleep(300);
+        printf("[pid %d] counter at %p = %u\n", pid, (void *)&counter, counter);
+        msleep(300);
     }
-
-    sys_exit(0);
+    return 0;
 }
