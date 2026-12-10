@@ -2,9 +2,8 @@
  * Tiny helper library for SlateOS user programs: system call wrappers.
  * There is no C library yet, so everything is written here by hand.
  *
- * Rules for user programs for now: no global variables without a value
- * (there is no .bss, so give globals a non-zero starting value), no standard
- * library, and _start must be the entry point.
+ * Rules for user programs for now: no standard library, and _start must be
+ * the entry point. Global variables work, with or without a starting value.
  */
 #ifndef USYS_H
 #define USYS_H

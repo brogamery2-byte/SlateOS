@@ -10,8 +10,8 @@ USER_CFLAGS := $(CFLAGS) -Isrc -Iuser
 USER_PROGS  := hello evil counter
 
 BUILD  := build
-OBJS   := $(BUILD)/boot.o $(BUILD)/interrupt.o $(BUILD)/switch.o $(BUILD)/gdt.o $(BUILD)/mem.o $(BUILD)/task.o $(BUILD)/user.o $(BUILD)/userprog.o $(BUILD)/kernel.o
-USER_BINS := $(foreach p,$(USER_PROGS),$(BUILD)/$(p).bin)
+OBJS   := $(BUILD)/boot.o $(BUILD)/interrupt.o $(BUILD)/switch.o $(BUILD)/gdt.o $(BUILD)/mem.o $(BUILD)/task.o $(BUILD)/elf.o $(BUILD)/user.o $(BUILD)/userprog.o $(BUILD)/kernel.o
+USER_ELFS := $(foreach p,$(USER_PROGS),$(BUILD)/$(p).elf)
 KERNEL := $(BUILD)/slateos.bin
 ISO    := $(BUILD)/slateos.iso
 
@@ -22,15 +22,13 @@ all: $(KERNEL)
 $(BUILD):
 > mkdir -p $(BUILD)
 
-# user programs: compile and link at 0x40000000, then strip down to the raw bytes
+# user programs: compile and link into an ELF executable at 0x40000000, then strip the symbols
 $(BUILD)/%.elf: user/%.c user/usys.h user/user.ld src/syscall.h | $(BUILD)
 > $(CC) $(USER_CFLAGS) -nostdlib -static -T user/user.ld -o $@ $<
+> strip --strip-all $@
 
-$(BUILD)/%.bin: $(BUILD)/%.elf
-> objcopy -O binary $< $@
-
-# the raw user programs get embedded into the kernel
-$(BUILD)/userprog.o: src/userprog.s $(USER_BINS) | $(BUILD)
+# the ELF files get embedded into the kernel
+$(BUILD)/userprog.o: src/userprog.s $(USER_ELFS) | $(BUILD)
 > $(CC) -m32 -c $< -o $@
 
 $(BUILD)/%.o: src/%.s | $(BUILD)

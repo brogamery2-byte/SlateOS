@@ -1,6 +1,6 @@
 # How user mode and system calls work (phase 2, part 2)
 
-This page explains how SlateOS runs programs with limited rights. Read [PROCESSES.md](PROCESSES.md) first. The code is in `src/gdt.c`, `src/user.c`, `src/switch.s` and `src/interrupt.s`, and the programs themselves are in `user/`. How each program gets private memory is covered in [ADDRESS_SPACES.md](ADDRESS_SPACES.md).
+This page explains how SlateOS runs programs with limited rights. Read [PROCESSES.md](PROCESSES.md) first. The code is in `src/gdt.c`, `src/user.c`, `src/switch.s` and `src/interrupt.s`, and the programs themselves are in `user/`. How each program gets private memory is covered in [ADDRESS_SPACES.md](ADDRESS_SPACES.md), and how program files are loaded in [ELF.md](ELF.md).
 
 ## Why user mode?
 
@@ -39,7 +39,7 @@ The TSS has many fields from the days of hardware task switching. We use only `s
 
 The CPU only lowers its privilege through `iret`. So `enter_user_mode` fakes an interrupt return: it pushes the five values an interrupt would have saved (`ss`, `esp`, `eflags`, `cs`, `eip`) using user values, then runs `iret`. The CPU "returns" to the program's first instruction in ring 3, with its stack in user memory.
 
-Every user program runs in a task of its own. The task starts as a normal kernel thread (`user_task_entry`) and its first act is to jump to ring 3.
+Every user program runs in a task of its own. The task starts as a normal kernel thread (`user_task_entry`) and its first act is to jump to ring 3, at the entry point the ELF file gave.
 
 ### 4. Leaving ring 3: system calls
 
@@ -78,7 +78,7 @@ This habit is one of the most important rules of kernel programming: everything 
 
 Every page table entry has a **user/supervisor** bit. If it is clear, only ring 0 can use the page. The kernel's identity mapping of RAM has it clear, so a user program can't read or write kernel memory. The user flag has to be set in the page directory entry as well as in the page table entry.
 
-User programs live at `0x40000000` (code and data), with a 16 KiB stack ending at `0x40100000`. Each process has its own address space, so every program can use these same addresses without seeing the others. `user_run` creates the address space, allocates fresh frames, copies the program into them and maps them there with `PAGE_USER`. When the program ends, `aspace_destroy` returns all of its frames. The boot self-test checks that nothing leaks. See [ADDRESS_SPACES.md](ADDRESS_SPACES.md) for the details.
+User programs live at `0x40000000` (code and data), with a 16 KiB stack ending at `0x40100000`. Each process has its own address space, so every program can use these same addresses without seeing the others. `user_run` creates the address space, lets the ELF loader fill it with the program, and adds a stack, all with `PAGE_USER`. When the program ends, `aspace_destroy` returns all of its frames. The boot self-test checks that nothing leaks. See [ADDRESS_SPACES.md](ADDRESS_SPACES.md) for the details.
 
 ### 7. Exceptions in user mode
 
@@ -104,18 +104,18 @@ The fault is a **protection violation** because the kernel page exists but is no
 
 User programs are ordinary C files in `user/`, but they are not part of the kernel's code:
 
-1. `gcc` compiles `user/hello.c`, and links it with `user/user.ld`, which places everything starting at `0x40000000`, with `_start` first
-2. `objcopy -O binary` turns the result into the raw bytes, with no headers
-3. `src/userprog.s` embeds those bytes in the kernel with `.incbin`
-4. `user_run` copies them to user memory when you type `run hello`
+1. `gcc` compiles `user/hello.c` and links it with `user/user.ld`, which places everything starting at `0x40000000`, with `_start` first
+2. `strip` removes the symbols, leaving an ELF executable (`build/hello.elf`)
+3. `src/userprog.s` embeds the file in the kernel with `.incbin`
+4. `user_run` hands it to the ELF loader when you type `run hello`
 
 The small helper library `user/usys.h` wraps the system calls so a program can call `sys_write(...)` instead of writing inline assembly each time.
 
-Rules for now: there is no C library, no `.bss` (give global variables a non-zero starting value), and the program must start at `_start`.
+Rules for now: there is no C library, and the program must start at `_start`. Global variables work, with or without a starting value.
 
 ## Limitations
 
-- The programs are raw blobs. An **ELF loader** will replace the raw-bytes trick
+- The ELF files are embedded in the kernel. They will be loaded from files once there is a filesystem
 - The system calls are few, and there is no way to read the keyboard from a user program yet
 
 ## Try it
@@ -125,6 +125,7 @@ run            list the programs
 run hello      a normal program: prints, sleeps, exits
 run evil       tries to read kernel memory and gets stopped
 start counter  start a program in the background (twice, to see two processes)
+elfinfo hello  show the program's ELF header
 spawn spin     start a busy task, then run hello: both run together
 ```
 
@@ -139,7 +140,7 @@ spawn spin     start a busy task, then run hello: both run together
 
 ## What comes next
 
-- **An ELF loader**, so programs can be real executables
 - **A small C library** with `printf`, `malloc` and friends, written on top of system calls
+- **A filesystem**, so programs are loaded from files
 
 Then the Slate Toolbox tools can become user programs.

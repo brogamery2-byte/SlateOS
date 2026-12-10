@@ -4,9 +4,9 @@
  * Boots through Multiboot (GRUB, or QEMU -kernel), sets up its own GDT and
  * IDT, handles CPU exceptions, hardware interrupts and system calls, manages
  * memory (frames, paging, heap, see mem.c), runs several tasks at once with a
- * preemptive scheduler (see task.c), runs user programs in ring 3, each in
- * an address space of its own (see user.c), and hosts a tiny built-in shell
- * on a VGA text console plus a serial console.
+ * preemptive scheduler (see task.c), runs user programs in ring 3, loaded from
+ * ELF files, each in an address space of its own (see user.c and elf.c), and
+ * hosts a tiny built-in shell on a VGA text console plus a serial console.
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -17,9 +17,10 @@
 #include "gdt.h"
 #include "task.h"
 #include "user.h"
+#include "elf.h"
 #include "syscall.h"
 
-#define SLATEOS_VERSION "0.0.6"
+#define SLATEOS_VERSION "0.0.7"
 #define MULTIBOOT_MAGIC 0x2BADB002u
 #define TIMER_HZ 100
 
@@ -164,14 +165,6 @@ static void term_dec(uint32_t v) {
         v /= 10;
     }
     while (i--) term_putc(buf[i]);
-}
-
-static void put_hex32(uint32_t v) {
-    term_write("0x");
-    for (int i = 28; i >= 0; i -= 4) {
-        uint32_t d = (v >> i) & 0xF;
-        term_putc((char)(d < 10 ? '0' + d : 'a' + (d - 10)));
-    }
 }
 
 /* ---------- kprintf ---------- */
@@ -620,6 +613,7 @@ static void cmd_help(void) {
     println("  kill ID      stop a task");
     println("  run NAME     run a user program and wait: hello, evil, counter");
     println("  start NAME   start a user program in the background");
+    println("  elfinfo NAME show the ELF header and segments of a program");
     println("  toolbox      list Slate Toolbox tools (planned)");
     println("  clear        clear the screen");
     println("  crash        trigger a CPU exception on purpose");
@@ -719,6 +713,9 @@ static void report_user_error(enum user_result res) {
     case USER_NO_SUCH_PROGRAM:
         println("No such program. Run 'run' without a name to see the list.");
         break;
+    case USER_BAD_EXECUTABLE:
+        println("That file is not a valid SlateOS executable (ELF check failed).");
+        break;
     case USER_NO_MEMORY:
         println("Not enough memory to start the program.");
         break;
@@ -766,6 +763,34 @@ static void cmd_start(const char *name) {
     enum user_result res = user_run(name, &id);
     if (res == USER_OK) kprintf("Started %s as task %u. It runs in the background, see 'ps'.\n", name, id);
     else report_user_error(res);
+}
+
+/* Show what the ELF loader sees in a program's file. */
+static void cmd_elfinfo(const char *name) {
+    if (!*name) {
+        println("Usage: elfinfo NAME. Programs:");
+        list_programs();
+        return;
+    }
+    const uint8_t *image;
+    uint32_t size;
+    if (!user_program_image(name, &image, &size)) {
+        println("No such program. Run 'run' without a name to see the list.");
+        return;
+    }
+    if (!elf_check(image, size)) {
+        println("Not a valid ELF executable for SlateOS.");
+        return;
+    }
+    const struct elf32_header *h = (const struct elf32_header *)image;
+    kprintf("%s: %u bytes, 32-bit ELF executable for i386\n", name, size);
+    kprintf("  entry point %p, %u program headers\n", h->entry, (uint32_t)h->phnum);
+    for (uint32_t i = 0; i < h->phnum; i++) {
+        const struct elf32_phdr *p =
+            (const struct elf32_phdr *)(image + h->phoff + i * (uint32_t)h->phentsize);
+        kprintf("  header %u: %s, address %p, %u bytes in file, %u bytes in memory\n", i,
+                p->type == PT_LOAD ? "LOAD" : "other", p->vaddr, p->filesz, p->memsz);
+    }
 }
 
 static void cmd_pagefault(void) {
@@ -819,6 +844,7 @@ static void shell_exec(char *line) {
     else if (streq(line, "kill")) cmd_kill(args);
     else if (streq(line, "run")) cmd_run(args);
     else if (streq(line, "start")) cmd_start(args);
+    else if (streq(line, "elfinfo")) cmd_elfinfo(args);
     else if (streq(line, "toolbox")) cmd_toolbox();
     else if (streq(line, "clear")) term_clear();
     else if (streq(line, "crash")) __asm__ volatile("ud2");   /* invalid opcode exception */
@@ -923,6 +949,68 @@ static void scheduler_start(void) {
     sched_ok = true;
 }
 
+static uint32_t rd32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static void wr32(uint8_t *p, uint32_t v) {
+    p[0] = (uint8_t)v;
+    p[1] = (uint8_t)(v >> 8);
+    p[2] = (uint8_t)(v >> 16);
+    p[3] = (uint8_t)(v >> 24);
+}
+
+/*
+ * Check the ELF loader's checks: a good file must be accepted, and files with
+ * one thing wrong each must be rejected. The kernel will one day load files
+ * written by anybody, so a bad file must never get through.
+ */
+static bool elf_selftest(void) {
+    const uint8_t *image;
+    uint32_t size;
+    if (!user_program_image("hello", &image, &size) || !elf_check(image, size)) return false;
+
+    uint8_t *copy = kmalloc(size);
+    if (!copy) return false;
+    for (uint32_t i = 0; i < size; i++) copy[i] = image[i];
+
+    /* find the first LOAD segment's program header in the copy */
+    uint32_t phoff = rd32(copy + 28);                       /* e_phoff */
+    uint32_t phnum = (uint32_t)copy[44] | ((uint32_t)copy[45] << 8);   /* e_phnum */
+    uint32_t load = 0;
+    for (uint32_t i = 0; i < phnum; i++) {
+        if (rd32(copy + phoff + i * 32) == PT_LOAD) {
+            load = phoff + i * 32;
+            break;
+        }
+    }
+    if (load == 0) {
+        kfree(copy);
+        return false;
+    }
+
+    bool ok = true;
+
+    copy[1] = 'X';                                   /* wrong magic number */
+    if (elf_check(copy, size)) ok = false;
+    copy[1] = image[1];
+
+    if (elf_check(copy, 40)) ok = false;             /* file cut off inside the header */
+
+    copy[18] = 0x28;                                 /* wrong kind of CPU (ARM) */
+    if (elf_check(copy, size)) ok = false;
+    copy[18] = image[18];
+
+    wr32(copy + load + 8, 0x00100000u);              /* a segment that wants to be loaded over kernel memory */
+    if (elf_check(copy, size)) ok = false;
+    wr32(copy + load + 8, rd32(image + load + 8));
+
+    if (!elf_check(copy, size)) ok = false;          /* everything put back: valid again */
+
+    kfree(copy);
+    return ok;
+}
+
 /*
  * Run the user programs.
  *   hello    must exit normally and make system calls
@@ -954,6 +1042,20 @@ static bool usermode_selftest(void) {
 }
 
 static void usermode_start(void) {
+    if (!mem_ready) {
+        fail("ELF loader (needs the memory manager)");
+        return;
+    }
+    /* the heap is not safe against task switches yet, so keep interrupts off while testing */
+    uint32_t f = irq_save();
+    bool elf_ok = elf_selftest();
+    irq_restore(f);
+    if (!elf_ok) {
+        fail("ELF loader self-test");
+        return;
+    }
+    ok("ELF loader self-test passed (good file accepted, 4 kinds of bad file rejected)");
+
     if (!sched_ok) {
         fail("user mode (needs the scheduler)");
         return;

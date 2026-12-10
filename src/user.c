@@ -1,15 +1,16 @@
 /*
  * SlateOS user programs: loading them and starting them.
  *
- * The programs are built separately (user/*.c) and embedded in the kernel as
- * raw bytes. To run one, we create a new address space, copy the program into
- * fresh frames mapped at USER_BASE with the "user" flag, add a stack, and
- * start a task that jumps to ring 3.
+ * The programs are built separately (user/*.c) as ELF executables and
+ * embedded in the kernel image (see userprog.s). To run one, we create a new
+ * address space, let the ELF loader (elf.c) put the program into it, add a
+ * stack, and start a task that jumps to ring 3 at the program's entry point.
  *
  * Every process gets its own address space, so any number of programs can run
- * at once, even though all of them think they live at USER_BASE.
+ * at once, even though all of them are linked to the same addresses.
  */
 #include "user.h"
+#include "elf.h"
 #include "mem.h"
 #include "task.h"
 #include "cpu.h"
@@ -22,7 +23,7 @@ extern const uint8_t user_counter_start[], user_counter_end[];
 
 struct user_program {
     const char *name;
-    const uint8_t *start;
+    const uint8_t *start;   /* the ELF file */
     const uint8_t *end;
 };
 
@@ -42,24 +43,37 @@ static bool same(const char *a, const char *b) {
     return *a == *b;
 }
 
+static const struct user_program *find_program(const char *name) {
+    for (uint32_t i = 0; i < NPROGRAMS; i++) {
+        if (same(name, programs[i].name)) return &programs[i];
+    }
+    return 0;
+}
+
 const char *user_program_name(uint32_t index) {
     return index < NPROGRAMS ? programs[index].name : 0;
 }
 
-/* Runs inside the new task, in kernel mode, and never comes back. */
-static void user_task_entry(void *arg) {
-    (void)arg;
-    enter_user_mode(USER_BASE, USER_STACK_TOP);
+bool user_program_image(const char *name, const uint8_t **image, uint32_t *size) {
+    const struct user_program *prog = find_program(name);
+    if (!prog) return false;
+    *image = prog->start;
+    *size = (uint32_t)(prog->end - prog->start);
+    return true;
 }
 
-/* Allocate a frame, fill it from src (n bytes, the rest zero) and map it into the address space. */
-static bool map_new_page(uint32_t aspace, uint32_t virt, const uint8_t *src, uint32_t n) {
+/* Runs inside the new task, in kernel mode, and never comes back. The entry point comes in as the argument. */
+static void user_task_entry(void *arg) {
+    enter_user_mode((uint32_t)arg, USER_STACK_TOP);
+}
+
+/* Map one fresh, zeroed page into the address space. */
+static bool map_zero_page(uint32_t aspace, uint32_t virt) {
     uint32_t frame = pmm_alloc_frame();
     if (!frame) return false;
 
-    uint8_t *dst = (uint8_t *)frame;   /* RAM is identity-mapped in every address space */
-    for (uint32_t i = 0; i < n; i++) dst[i] = src[i];
-    for (uint32_t i = n; i < PAGE_SIZE; i++) dst[i] = 0;
+    uint8_t *dst = (uint8_t *)frame;
+    for (uint32_t i = 0; i < PAGE_SIZE; i++) dst[i] = 0;
 
     if (!aspace_map(aspace, virt, frame, PAGE_USER | PAGE_WRITE)) {
         pmm_free_frame(frame);
@@ -69,11 +83,11 @@ static bool map_new_page(uint32_t aspace, uint32_t virt, const uint8_t *src, uin
 }
 
 enum user_result user_run(const char *name, uint32_t *task_id) {
-    const struct user_program *prog = 0;
-    for (uint32_t i = 0; i < NPROGRAMS; i++) {
-        if (same(name, programs[i].name)) prog = &programs[i];
-    }
+    const struct user_program *prog = find_program(name);
     if (!prog) return USER_NO_SUCH_PROGRAM;
+
+    uint32_t size = (uint32_t)(prog->end - prog->start);
+    if (!elf_check(prog->start, size)) return USER_BAD_EXECUTABLE;
 
     uint32_t f = irq_save();
 
@@ -83,26 +97,17 @@ enum user_result user_run(const char *name, uint32_t *task_id) {
         return USER_NO_MEMORY;
     }
 
-    uint32_t size = (uint32_t)(prog->end - prog->start);
-    uint32_t pages = (size + PAGE_SIZE - 1) / PAGE_SIZE;
-    if (pages == 0) pages = 1;
-    bool ok = pages <= USER_CODE_MAX_PAGES;
+    /* the program itself: code, data and bss, from the ELF file */
+    uint32_t entry = 0;
+    bool ok = elf_load(prog->start, size, aspace, &entry);
 
-    /* code and data: copy the program into frames mapped at USER_BASE */
-    for (uint32_t i = 0; ok && i < pages; i++) {
-        uint32_t off = i * PAGE_SIZE;
-        uint32_t n = size > off ? size - off : 0;
-        if (n > PAGE_SIZE) n = PAGE_SIZE;
-        ok = map_new_page(aspace, USER_BASE + off, prog->start + off, n);
-    }
-
-    /* stack: empty zeroed pages just below USER_STACK_TOP */
+    /* the stack: empty zeroed pages just below USER_STACK_TOP */
     for (uint32_t i = 0; ok && i < USER_STACK_PAGES; i++) {
-        ok = map_new_page(aspace, USER_STACK_TOP - (i + 1) * PAGE_SIZE, prog->start, 0);
+        ok = map_zero_page(aspace, USER_STACK_TOP - (i + 1) * PAGE_SIZE);
     }
 
     uint32_t id = TASK_INVALID;
-    if (ok) id = task_create_user(prog->name, user_task_entry, 0, aspace);
+    if (ok) id = task_create_user(prog->name, user_task_entry, (void *)entry, aspace);
     if (id == TASK_INVALID) {
         aspace_destroy(aspace);   /* frees everything mapped so far */
         irq_restore(f);

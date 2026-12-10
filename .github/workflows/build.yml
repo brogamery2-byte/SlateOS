@@ -22,6 +22,11 @@ jobs:
       - name: Build kernel
         run: make
 
+      - name: Look at the user programs as ELF files
+        run: |
+          file build/hello.elf
+          readelf -h -l build/hello.elf
+
       - name: Check Multiboot header
         run: grub-file --is-x86-multiboot build/slateos.bin
 
@@ -29,7 +34,7 @@ jobs:
         run: |
           timeout 25 qemu-system-i386 -m 128M -kernel build/slateos.bin -display none -serial file:serial.log || true
           cat serial.log
-          grep -q "SlateOS 0.0.6" serial.log
+          grep -q "SlateOS 0.0.7" serial.log
           grep -q "GDT and TSS loaded" serial.log
           grep -q "IDT loaded" serial.log
           grep -q "timer is ticking" serial.log
@@ -39,7 +44,9 @@ jobs:
           grep -q "memory self-test passed" serial.log
           grep -q "scheduler started" serial.log
           grep -q "scheduler self-test passed" serial.log
+          grep -q "ELF loader self-test passed" serial.log
           grep -q "Hello from user mode" serial.log
+          grep -q "bss section is zeroed" serial.log
           grep -q "hello exited with code 0" serial.log
           grep -q "evil crashed" serial.log
           grep -q "user-mode self-test passed" serial.log
@@ -65,7 +72,7 @@ jobs:
           ls -l build/slateos.iso
           timeout 35 qemu-system-i386 -m 128M -cdrom build/slateos.iso -boot d -display none -serial file:serial-iso.log || true
           cat serial-iso.log
-          grep -q "SlateOS 0.0.6" serial-iso.log
+          grep -q "SlateOS 0.0.7" serial-iso.log
           grep -q "user-mode self-test passed" serial-iso.log
 
       - name: Checksums
