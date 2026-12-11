@@ -1,6 +1,6 @@
 # How user mode and system calls work (phase 2, part 2)
 
-This page explains how SlateOS runs programs with limited rights. Read [PROCESSES.md](PROCESSES.md) first. The code is in `src/gdt.c`, `src/user.c`, `src/switch.s` and `src/interrupt.s`, and the programs themselves are in `user/`. How each program gets private memory is covered in [ADDRESS_SPACES.md](ADDRESS_SPACES.md), how program files are loaded in [ELF.md](ELF.md), and the C library programs use in [LIBC.md](LIBC.md).
+This page explains how SlateOS runs programs with limited rights. Read [PROCESSES.md](PROCESSES.md) first. The code is in `src/gdt.c`, `src/user.c`, `src/switch.s` and `src/interrupt.s`, and the programs themselves are in `user/`. How each program gets private memory is covered in [ADDRESS_SPACES.md](ADDRESS_SPACES.md), how program files are loaded in [ELF.md](ELF.md), the C library programs use in [LIBC.md](LIBC.md), and files in [FILESYSTEM.md](FILESYSTEM.md).
 
 ## Why user mode?
 
@@ -11,7 +11,7 @@ The CPU has a feature for this: **privilege levels**, called **rings**. x86 has 
 - **Ring 0** (kernel mode): can do anything
 - **Ring 3** (user mode): can't run privileged instructions (`cli`, `hlt`, `in`, `out`, loading `cr3`...), and can only touch memory that is marked as user memory
 
-A user program that breaks a rule triggers an exception, and the kernel decides what to do. SlateOS kills the program and keeps running. Try `run evil`.
+A user program that breaks a rule triggers an exception, and the kernel decides what to do. SlateOS kills the program and keeps running. Try `evil`.
 
 ## The pieces
 
@@ -53,26 +53,34 @@ The convention:
 |----------|---------|
 | `eax` | system call number |
 | `ebx`, `ecx`, `edx` | arguments |
-| `eax` on return | result |
+| `eax` on return | result. Negative means an error |
 
 The calls so far (`src/syscall.h`):
 
 | Number | Name | Does |
 |--------|------|------|
 | 0 | `exit(code)` | ends the program |
-| 1 | `write(buf, len)` | prints text |
+| 1 | `write(fd, buf, len)` | writes to the console (fd 1, 2) or to a file |
 | 2 | `getpid()` | the caller's task id |
 | 3 | `sleep(ms)` | sleeps |
 | 4 | `uptime()` | milliseconds since boot |
 | 5 | `yield()` | gives up the time slice |
 | 6 | `sbrk(n)` | moves the end of the program's heap |
 | 7 | `getchar()` | waits for a key and returns it |
+| 8 | `open(path, flags)` | opens a file, returns a descriptor |
+| 9 | `read(fd, buf, len)` | reads from a file (fd 0: the keyboard) |
+| 10 | `close(fd)` | closes a file |
+| 11 | `lseek(fd, off, whence)` | moves the position in a file |
+| 12 | `stat(path, &st)` | size, file or directory |
+| 13 | `readdir(fd, i, &entry)` | lists a directory |
+| 14 | `mkdir(path)` | makes a directory |
+| 15 | `unlink(path)` | deletes a file or empty directory |
 
-The kernel side is `syscall_handler` in `kernel.c`: a `switch` on `eax`.
+The kernel side is `syscall_handler` in `kernel.c`: a `switch` on `eax`. The file calls are handled in `src/fsys.c`.
 
 ### 5. Never trust the user
 
-`write` receives a pointer from the program. What if it points into the kernel, or at memory that doesn't exist? Reading it would leak kernel data, or crash the kernel itself. So the kernel first checks that the whole range is **user memory that exists** (`user_range_ok`, which looks at the page tables), and the length is sane. Otherwise `write` just returns -1.
+`write` receives a pointer from the program. What if it points into the kernel, or at memory that doesn't exist? Reading it would leak kernel data, or crash the kernel itself. So the kernel first checks that the whole range is **user memory that exists** (`user_range_ok`, which looks at the page tables), and the length is sane. Otherwise the call just returns an error. File names are copied out of user memory one page at a time (`user_copy_string`), with the same check.
 
 This habit is one of the most important rules of kernel programming: everything that comes from user mode is hostile until checked.
 
@@ -80,7 +88,7 @@ This habit is one of the most important rules of kernel programming: everything 
 
 Every page table entry has a **user/supervisor** bit. If it is clear, only ring 0 can use the page. The kernel's identity mapping of RAM has it clear, so a user program can't read or write kernel memory. The user flag has to be set in the page directory entry as well as in the page table entry.
 
-User programs live at `0x40000000` (code and data), with a 16 KiB stack ending at `0x40100000` and a heap starting at `0x40200000`. Each process has its own address space, so every program can use these same addresses without seeing the others. `user_run` creates the address space, lets the ELF loader fill it with the program, and adds a stack, all with `PAGE_USER`. When the program ends, `aspace_destroy` returns all of its frames. The boot self-test checks that nothing leaks. See [ADDRESS_SPACES.md](ADDRESS_SPACES.md) for the details.
+User programs live at `0x40000000` (code and data), with a 16 KiB stack ending at `0x40100000` and a heap starting at `0x40200000`. Each process has its own address space, so every program can use these same addresses without seeing the others. `user_run` creates the address space, lets the ELF loader fill it with the program, and adds a stack, all with `PAGE_USER`. When the program ends, `aspace_destroy` returns all of its frames, and its open files are closed. The boot self-test checks that nothing leaks. See [ADDRESS_SPACES.md](ADDRESS_SPACES.md) for the details.
 
 ### 7. Exceptions in user mode
 
@@ -89,11 +97,11 @@ When the CPU raises an exception, `isr_handler` checks the privilege level in th
 Try it:
 
 ```
-slate> run evil
+slate> evil
 evil: trying to read kernel memory...
 [evil crashed: Page fault at eip 0x40000053, address 0x100000 (protection violation)]
 The CPU stopped it. The kernel is fine and keeps running.
-slate> run hello
+slate> hello
 ```
 
 The fault is a **protection violation** because the kernel page exists but is not marked for users. If a program used an address that isn't mapped at all, it would say **page not present** instead.
@@ -102,31 +110,30 @@ The fault is a **protection violation** because the kernel page exists but is no
 
 `isr_common` now also pushes and pops `ds`, `es`, `fs` and `gs`, and loads the kernel's data segments on entry. A user program has different values in them. Also, after an `iret` into ring 3 the CPU clears any data segment register that holds a kernel selector, so we must restore the user's own values before returning.
 
-## How the programs are built
+## How the programs are built and found
 
 User programs are ordinary C files in `user/`, written with the C library, but they are not part of the kernel's code:
 
 1. `gcc` compiles `user/hello.c` and links it with the startup code and the C library, using `user/user.ld`, which places everything starting at `0x40000000`
 2. `strip` removes the symbols, leaving an ELF executable (`build/hello.elf`)
-3. `src/userprog.s` embeds the file in the kernel with `.incbin`
-4. `user_run` hands it to the ELF loader when you type `run hello`
+3. the Makefile copies it into the initial ramdisk as `/bin/hello`, and the ramdisk is embedded in the kernel
+4. when you type `hello`, the shell asks `user_run` to read `/bin/hello` through the file system and hand it to the ELF loader
 
 A program is a normal C file with a `main`. See [LIBC.md](LIBC.md) for what you can use, and how to add a program.
 
 ## Limitations
 
-- The ELF files are embedded in the kernel. They will be loaded from files once there is a filesystem
-- There are no files for programs to read or write yet, and no `fork`, `exec` or `wait`
+- Programs can't start other programs yet: there is no `fork`, `exec` or `wait`. Only the shell starts them
+- Nothing is saved when the machine is switched off: the files are in RAM or inside the kernel
 
 ## Try it
 
 ```
-run            list the programs
-run hello      a normal program: prints, sleeps, exits
-run evil       tries to read kernel memory and gets stopped
+hello          a normal program: prints, sleeps, exits
+evil           tries to read kernel memory and gets stopped
 run echo a b   a program with arguments
-run calc       an interactive program (type quit to leave)
-start counter  start a program in the background (twice, to see two processes)
+calc           an interactive program (type quit to leave)
+counter &      start a program in the background (twice, to see two processes)
 elfinfo hello  show the program's ELF header
 spawn spin     start a busy task, then run hello: both run together
 ```
@@ -136,11 +143,12 @@ spawn spin     start a busy task, then run hello: both run together
 1. Write `user/count.c` that prints the numbers 1 to 5, one per second. Add it as described in LIBC.md.
 2. Make `evil` do something else wrong: run the instruction `cli` (privileged), or write to address 0. What exception does each cause?
 3. Add a system call `SYS_TICKS` that returns the raw tick count, and use it from a program.
-4. Try a bad pointer: make a program call `sys_write((const char *)0x100000, 10)`. What does the kernel return, and why does it not crash?
+4. Try a bad pointer: make a program call `write(1, (const char *)0x100000, 10)`. What does the kernel return, and why does it not crash?
 5. Make `hello` print its own stack address. Is it near `0x40100000`?
 6. Harder: add a `SYS_KILL` system call so a program can stop another one.
 
 ## What comes next
 
-- **A filesystem**, so programs can read and write files, and be loaded from files
+- **Files that survive a reboot**, with a disk driver and a disk file system
+- **`fork`, `exec` and `wait`**, so programs can start programs, and a shell that is a program
 - **The Slate Toolbox**, as programs built on the C library

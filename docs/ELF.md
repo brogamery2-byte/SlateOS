@@ -6,7 +6,7 @@ This page explains how SlateOS turns a program file into a running process. The 
 
 A compiled program is a file. Something has to read that file and put the right bytes in the right places in memory. For that, the OS and the compiler agree on a **file format**. On Linux, the BSDs and many other systems it is **ELF** (Executable and Linkable Format). SlateOS uses it too, so the same tools (`gcc`, `ld`, `readelf`) that build Linux programs build SlateOS programs.
 
-Until now, user programs were *raw bytes*: the build stripped everything except the code, and the kernel copied the blob to `0x40000000`. That worked, but:
+In the first version of user mode, programs were *raw bytes*: the build stripped everything except the code, and the kernel copied the blob to `0x40000000`. That worked, but:
 
 - there was nowhere to say how big the program's zero-filled data (the `.bss`) is
 - the entry point had to be the first byte of the blob
@@ -72,11 +72,15 @@ Other segment types (like `PT_GNU_STACK`) are ignored.
 
 Then `user_run` adds a stack and starts a task that jumps to ring 3 at `entry`.
 
-Compare with before: the entry point comes from the file, and the sizes come from the file, so the kernel code no longer has to know anything about how a particular program was built.
+The entry point comes from the file, and the sizes come from the file, so the kernel code no longer has to know anything about how a particular program was built.
+
+## Where the file comes from
+
+`user_run` reads the whole file through the virtual file system (`/bin/NAME`, see [FILESYSTEM.md](FILESYSTEM.md)) into a buffer from the kernel heap, checks it, lets `elf_load` copy what it needs into the new address space, and frees the buffer again. Anything can be a program that way: a path such as `/tmp/mytool` runs that file.
 
 ## The kernel must not trust the file
 
-Today the ELF files are embedded in the kernel, so we trust them. But the loader is written as if they came from a stranger, because once SlateOS has a filesystem they will. `elf_check` verifies every number before it is used:
+The files in `/bin` are part of the kernel image, so today we trust them. But the loader is written as if they came from a stranger, because as soon as programs can be written to a disk, they will. `elf_check` verifies every number before it is used:
 
 - the magic number, the 32-bit and little-endian markers, the type and the CPU
 - the program header table is inside the file (and `phnum * phentsize` doesn't overflow)
@@ -85,17 +89,17 @@ Today the ELF files are embedded in the kernel, so we trust them. But the loader
 
 The last-but-one rule is the important one. Without it, a file could say "load me at `0x00100000`" and the kernel would happily copy attacker-chosen bytes over its own code. The checks are written so that the arithmetic can't wrap around: for example `memsz > LIMIT - vaddr` instead of `vaddr + memsz > LIMIT`.
 
-The boot self-test tries a good file and four broken ones (wrong magic, cut-off file, wrong CPU, a segment aimed at kernel memory) and requires the first to pass and the rest to fail.
+The boot self-test tries a good file and four broken ones (wrong magic, cut-off file, wrong CPU, a segment aimed at kernel memory) and requires the first to pass and the rest to fail. The test takes a copy of `/bin/hello` from the file system and damages the copy.
 
-## How the programs are built now
+## How the programs are built
 
 The Makefile turns `user/hello.c` into `build/hello.elf`:
 
-1. `gcc` compiles and links it with `user/user.ld`
+1. `gcc` compiles and links it, together with the C library, using `user/user.ld`
 2. `strip` removes the symbols (the loader doesn't need them)
-3. `src/userprog.s` embeds the whole ELF file into the kernel with `.incbin`
+3. the file is copied into the initial ramdisk as `/bin/hello`, and the ramdisk is embedded in the kernel
 
-The linker script now declares one loadable segment (`PHDRS`) that starts at `0x40000000` and contains `.text`, `.rodata`, `.data` and `.bss`. Because the script marks it readable, writable and executable (flags 7), `readelf` shows `RWE`. Splitting it into separate read-only and executable segments needs per-page permissions, which is a later improvement.
+The linker script declares one loadable segment (`PHDRS`) that starts at `0x40000000` and contains `.text`, `.rodata`, `.data` and `.bss`. Because the script marks it readable, writable and executable (flags 7), `readelf` shows `RWE`. Splitting it into separate read-only and executable segments needs per-page permissions, which is a later improvement.
 
 ## Look at a real ELF file
 
@@ -103,9 +107,9 @@ In the shell:
 
 ```
 slate> elfinfo hello
-hello: 5000 bytes, 32-bit ELF executable for i386
+hello: 9000 bytes, 32-bit ELF executable for i386
   entry point 0x40000000, 1 program headers
-  header 0: LOAD, address 0x40000000, 676 bytes in file, 1700 bytes in memory
+  header 0: LOAD, address 0x40000000, 4700 bytes in file, 6000 bytes in memory
 ```
 
 (The exact numbers will differ.) Notice that the file part is smaller than the memory part: that difference is the `.bss`.
@@ -116,6 +120,7 @@ On your computer or in a Codespace, after `make`:
 readelf -h build/hello.elf     # the ELF header
 readelf -l build/hello.elf     # the program headers
 hexdump -C build/hello.elf | head    # the first bytes: 7f 45 4c 46 ...
+tar tvf build/initrd.tar       # the ramdisk, with every program in bin/
 ```
 
 CI prints the same information in its log.
@@ -124,8 +129,8 @@ CI prints the same information in its log.
 
 - Only static executables: no shared libraries or dynamic linking
 - Every page is readable, writable and executable. Real systems separate code from data
-- The files are still embedded in the kernel. Loading them from a filesystem comes in phase 3
-- No command line arguments or environment yet
+- Programs still all live in the initial ramdisk, which is part of the kernel. Loading them from a real disk comes with a disk driver
+- The program name is the only thing besides arguments that a program is told. There is no environment
 
 ## Exercises
 
@@ -133,9 +138,11 @@ CI prints the same information in its log.
 2. Add a bigger zeroed array to `hello` (say 100 KiB). How does the file size change? And the memory size?
 3. In `elf_selftest`, add a test where `memsz` is smaller than `filesz`. Does `elf_check` reject it?
 4. Make `elf_check` also reject a file with more than one `PT_LOAD` that overlaps another. (Why might that be dangerous?)
-5. Harder: split the linker script into two segments: one read-only and one writable. What would the loader need so that the code pages can't be written?
-6. Harder: print the program headers of a real Linux binary on your computer with `readelf -l /bin/ls` and compare. What is different?
+5. Copy a program: `cp /bin/hello /tmp/hi`, then run `/tmp/hi`. Why does it work?
+6. Make a file that isn't a program: `write /tmp/fake hello`, then run `/tmp/fake`. Which check catches it?
+7. Harder: split the linker script into two segments: one read-only and one writable. What would the loader need so that the code pages can't be written?
+8. Harder: print the program headers of a real Linux binary on your computer with `readelf -l /bin/ls` and compare. What is different?
 
 ## What comes next
 
-A small **C library** so programs can use `printf` and `malloc` instead of raw system calls, and a **filesystem** so programs can be loaded from files instead of from inside the kernel.
+Files that survive a reboot, then `fork` and `exec`, so that programs can start other programs and the shell can become a program itself.
