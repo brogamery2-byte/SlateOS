@@ -1,3 +1,5 @@
 build/
 *.iso
 *.log
+disk.img
+disk.sha256

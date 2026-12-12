@@ -31,11 +31,17 @@ jobs:
       - name: Check Multiboot header
         run: grub-file --is-x86-multiboot build/slateos.bin
 
+      - name: Create a test disk
+        run: |
+          make disk
+          fdisk -l disk.img
+          sha256sum disk.img > disk.sha256
+
       - name: Boot the kernel in QEMU and check the boot log
         run: |
-          timeout 35 qemu-system-i386 -m 128M -kernel build/slateos.bin -display none -serial file:serial.log || true
+          timeout 40 qemu-system-i386 -m 128M -kernel build/slateos.bin -display none -serial file:serial.log -drive file=disk.img,format=raw,if=ide,index=0 || true
           cat serial.log
-          grep -q "SlateOS 0.0.9" serial.log
+          grep -q "SlateOS 0.0.10" serial.log
           grep -q "GDT and TSS loaded" serial.log
           grep -q "IDT loaded" serial.log
           grep -q "timer is ticking" serial.log
@@ -45,6 +51,9 @@ jobs:
           grep -q "memory self-test passed" serial.log
           grep -q "initrd mounted at /" serial.log
           grep -q "VFS self-test passed" serial.log
+          grep -q "storage: hda 16 MiB" serial.log
+          grep -q "storage: hda1 15 MiB" serial.log
+          grep -q "storage self-test passed (read, write and verify" serial.log
           grep -q "scheduler started" serial.log
           grep -q "scheduler self-test passed" serial.log
           grep -q "ELF loader self-test passed" serial.log
@@ -59,6 +68,9 @@ jobs:
           grep -q "user-mode self-test passed" serial.log
           if grep -q "FAIL" serial.log; then exit 1; fi
           if grep -q "KERNEL PANIC" serial.log; then exit 1; fi
+
+      - name: Check that the disk test put everything back
+        run: sha256sum -c disk.sha256
 
       - name: Check that the command line arguments arrived
         run: |
@@ -83,10 +95,11 @@ jobs:
       - name: Boot the ISO in QEMU and check the boot log
         run: |
           ls -l build/slateos.iso
-          timeout 45 qemu-system-i386 -m 128M -cdrom build/slateos.iso -boot d -display none -serial file:serial-iso.log || true
+          timeout 50 qemu-system-i386 -m 128M -cdrom build/slateos.iso -boot d -display none -serial file:serial-iso.log -drive file=disk.img,format=raw,if=ide,index=0 || true
           cat serial-iso.log
-          grep -q "SlateOS 0.0.9" serial-iso.log
+          grep -q "SlateOS 0.0.10" serial-iso.log
           grep -q "VFS self-test passed" serial-iso.log
+          grep -q "storage self-test passed" serial-iso.log
           grep -q "user-mode self-test passed" serial-iso.log
 
       - name: Checksums

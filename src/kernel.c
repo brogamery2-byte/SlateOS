@@ -5,9 +5,9 @@
  * IDT, handles CPU exceptions, hardware interrupts and system calls, manages
  * memory (frames, paging, heap, see mem.c), runs several tasks at once with a
  * preemptive scheduler (see task.c), mounts a virtual file system (see vfs.c),
- * runs user programs from files in ring 3, each in an address space of its own
- * (see user.c and elf.c), and hosts a tiny built-in shell on a VGA text
- * console plus a serial console.
+ * finds disks (see blk.c and ata.c), runs user programs from files in ring 3,
+ * each in an address space of its own (see user.c and elf.c), and hosts a tiny
+ * built-in shell on a VGA text console plus a serial console.
  */
 #include <stdint.h>
 #include <stddef.h>
@@ -21,9 +21,10 @@
 #include "elf.h"
 #include "vfs.h"
 #include "fsys.h"
+#include "blk.h"
 #include "syscall.h"
 
-#define SLATEOS_VERSION "0.0.9"
+#define SLATEOS_VERSION "0.0.10"
 #define MULTIBOOT_MAGIC 0x2BADB002u
 #define TIMER_HZ 100
 
@@ -655,6 +656,14 @@ static void print_num_col(uint32_t v, uint32_t width) {
     term_dec(v);
 }
 
+/* Print the lowest `count` hexadecimal digits of v, with leading zeros. */
+static void put_hex_digits(uint32_t v, uint32_t count) {
+    for (int i = (int)count - 1; i >= 0; i--) {
+        uint32_t d = (v >> (i * 4)) & 0xF;
+        term_putc((char)(d < 10 ? '0' + d : 'a' + (d - 10)));
+    }
+}
+
 static void readline(char *buf, size_t max) {
     size_t n = 0;
     for (;;) {
@@ -687,6 +696,8 @@ static void cmd_help(void) {
     println("  uptime        time since boot, from the timer");
     println("  mem           memory and heap usage");
     println("  memtest       run the memory self-test again");
+    println("  disks         list disks and partitions");
+    println("  sector D N    hex dump of sector N of disk or partition D");
     println("  ps            list tasks");
     println("  spawn WHAT    start a kernel task: worker or spin");
     println("  kill ID       stop a task");
@@ -732,6 +743,74 @@ static void cmd_memtest(void) {
     bool passed = memory_selftest();
     irq_restore(f);
     println(passed ? "Memory self-test passed." : "Memory self-test FAILED.");
+}
+
+static void cmd_disks(void) {
+    uint32_t n = blk_count();
+    if (n == 0) {
+        println("No disks found. See docs/STORAGE.md to attach one to the virtual machine.");
+        return;
+    }
+    println("  NAME    SIZE          KIND       INFO");
+    for (uint32_t i = 0; i < n; i++) {
+        const struct blkdev *d = blk_get(i);
+        uint32_t mib = d->sectors / 2048;
+        term_write("  ");
+        term_write(d->name);
+        pad_to(8, slen(d->name));
+        kprintf("%u MiB", mib);
+        pad_to(14, digits(mib) + 4);
+        if (d->is_partition) {
+            term_write("partition  ");
+            kprintf("type 0x%x, starts at sector %u\n", (uint32_t)d->part_type, d->start);
+        } else {
+            term_write("disk       ");
+            println(d->model);
+            if (d->has_gpt) println("          (GPT partition table: not supported yet)");
+            if (d->has_extended) println("          (extended partitions are not supported yet)");
+        }
+    }
+}
+
+/* Show the first 128 bytes of a sector in hexadecimal, and as text. */
+static void cmd_sector(const char *args) {
+    char name[16];
+    const char *rest = split_word(args, name, sizeof name);
+    uint32_t lba;
+    if (!name[0] || !parse_uint(rest, &lba)) {
+        println("Usage: sector DEVICE NUMBER   (for example: sector hda 0)");
+        return;
+    }
+    struct blkdev *d = blk_find(name);
+    if (!d) {
+        kprintf("No such disk or partition: %s (see 'disks')\n", name);
+        return;
+    }
+
+    uint8_t buf[BLK_SECTOR_SIZE];
+    uint32_t f = irq_save();
+    int r = blk_read(d, lba, 1, buf);
+    irq_restore(f);
+    if (r != BLK_OK) {
+        kprintf("Cannot read sector %u of %s (error %d)\n", lba, name, r);
+        return;
+    }
+
+    kprintf("%s, sector %u (the first 128 of 512 bytes):\n", name, lba);
+    for (uint32_t off = 0; off < 128; off += 16) {
+        put_hex_digits(off, 4);
+        term_write("  ");
+        for (uint32_t i = 0; i < 16; i++) {
+            put_hex_digits(buf[off + i], 2);
+            term_putc(' ');
+        }
+        term_putc(' ');
+        for (uint32_t i = 0; i < 16; i++) {
+            uint8_t c = buf[off + i];
+            term_putc(c >= 32 && c < 127 ? (char)c : '.');
+        }
+        term_putc('\n');
+    }
 }
 
 static void cmd_ps(void) {
@@ -975,6 +1054,8 @@ static void shell_exec(char *line) {
     else if (streq(line, "uptime")) cmd_uptime();
     else if (streq(line, "mem")) cmd_mem();
     else if (streq(line, "memtest")) cmd_memtest();
+    else if (streq(line, "disks")) cmd_disks();
+    else if (streq(line, "sector")) cmd_sector(args);
     else if (streq(line, "ps")) cmd_ps();
     else if (streq(line, "spawn")) cmd_spawn(args);
     else if (streq(line, "kill")) cmd_kill(args);
@@ -1070,6 +1151,40 @@ static void filesystem_init(void) {
     }
     ok("VFS self-test passed (paths, read-only initrd, writable ramfs, no leaks)");
     vfs_ready = true;
+}
+
+/* Find the disks and test them. A machine without a disk is fine: nothing needs one yet. */
+static void storage_init(void) {
+    if (!mem_ready) {
+        fail("storage (needs the memory manager)");
+        return;
+    }
+
+    uint32_t f = irq_save();
+    blk_init();
+    irq_restore(f);
+
+    uint32_t n = blk_count();
+    if (n == 0) {
+        ok("storage: no disks found (that is fine, nothing needs one yet)");
+        return;
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        const struct blkdev *d = blk_get(i);
+        ok_prefix();
+        if (d->is_partition) {
+            kprintf("storage: %s %u MiB, partition of type 0x%x\n", d->name, d->sectors / 2048, (uint32_t)d->part_type);
+        } else {
+            kprintf("storage: %s %u MiB, %s\n", d->name, d->sectors / 2048, d->model);
+        }
+    }
+
+    f = irq_save();   /* the test uses the heap */
+    int r = blk_selftest();
+    irq_restore(f);
+    if (r == 0) fail("storage self-test");
+    else if (r == 1) ok("storage self-test passed (read only: the disk has no scratch marker, so nothing was written)");
+    else ok("storage self-test passed (read, write and verify on the scratch sectors)");
 }
 
 /* Start two busy tasks and check that both of them get to run while we wait. */
@@ -1280,6 +1395,7 @@ void kernel_main(uint32_t magic, uint32_t mbi_addr) {
 
     memory_init();
     filesystem_init();
+    storage_init();
     scheduler_start();
     usermode_start();
 
