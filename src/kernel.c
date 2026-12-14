@@ -6,7 +6,8 @@
  * memory (frames, paging, heap, see mem.c), runs several tasks at once with a
  * preemptive scheduler (see task.c), mounts a virtual file system (see vfs.c),
  * finds disks (see blk.c and ata.c), runs user programs from files in ring 3,
- * each in an address space of its own (see user.c and elf.c), and hosts a tiny
+ * each in an address space of its own (see user.c and elf.c), lets programs
+ * start programs (fork, exec and wait, see process.c), and hosts a tiny
  * built-in shell on a VGA text console plus a serial console.
  */
 #include <stdint.h>
@@ -16,15 +17,17 @@
 #include "mem.h"
 #include "cpu.h"
 #include "gdt.h"
+#include "regs.h"
 #include "task.h"
 #include "user.h"
+#include "process.h"
 #include "elf.h"
 #include "vfs.h"
 #include "fsys.h"
 #include "blk.h"
 #include "syscall.h"
 
-#define SLATEOS_VERSION "0.0.10"
+#define SLATEOS_VERSION "0.0.11"
 #define MULTIBOOT_MAGIC 0x2BADB002u
 #define TIMER_HZ 100
 
@@ -312,15 +315,6 @@ static void pic_eoi(uint32_t irq) {
 
 /* ---------- interrupt handling ---------- */
 
-/* Register state saved by the stubs in interrupt.s (order matters). */
-struct regs {
-    uint32_t gs, fs, es, ds;                           /* pushed by isr_common */
-    uint32_t edi, esi, ebp, esp, ebx, edx, ecx, eax;   /* pushed by pusha */
-    uint32_t int_no, err_code;                         /* pushed by the stub */
-    uint32_t eip, cs, eflags;                          /* pushed by the CPU */
-    uint32_t useresp, ss;                              /* pushed by the CPU, only if it came from user mode */
-};
-
 static const char *const exception_names[32] = {
     "Divide error", "Debug", "Non-maskable interrupt", "Breakpoint",
     "Overflow", "Bound range exceeded", "Invalid opcode", "Device not available",
@@ -379,6 +373,7 @@ static void user_fault(struct regs *r) {
     println("The CPU stopped it. The kernel is fine and keeps running.");
     color = C_GREY;
     user_crashes++;
+    task_current()->exit_code = 139;   /* the usual number for a crash */
     task_exit();
 }
 
@@ -388,6 +383,7 @@ static void syscall_handler(struct regs *r) {
     switch (r->eax) {
     case SYS_EXIT:
         user_last_exit = (int)r->ebx;
+        task_current()->exit_code = (int)r->ebx;   /* kept for the parent, which may wait for it */
         kprintf("[%s exited with code %d]\n", task_current()->name, (int)r->ebx);
         task_exit();
         break;
@@ -450,6 +446,15 @@ static void syscall_handler(struct regs *r) {
     case SYS_MKDIR:
     case SYS_UNLINK:
         r->eax = (uint32_t)fsys_call(r->eax, r->ebx, r->ecx, r->edx);
+        break;
+    case SYS_FORK:
+        r->eax = (uint32_t)process_fork(r);
+        break;
+    case SYS_EXEC:
+        r->eax = (uint32_t)process_exec(r, r->ebx, r->ecx);   /* on success this rewrote r: the program is a new one */
+        break;
+    case SYS_WAITPID:
+        r->eax = (uint32_t)process_wait(r->ebx, r->ecx, r->edx);
         break;
     default:
         r->eax = (uint32_t)-1;   /* unknown system call */
@@ -712,6 +717,7 @@ static void cmd_help(void) {
     println("Any other word runs the program with that name from /bin. Try:");
     println("  ls /     ls /bin     cat /etc/motd     wc /README.txt     calc");
     println("  write /tmp/a.txt hello     cat /tmp/a.txt     cp /etc/motd /tmp/m     rm /tmp/m");
+    println("  sh           a shell that is a program (uses fork, exec and wait). Leave it with: exit");
 }
 
 static void cmd_uptime(void) {
@@ -1298,6 +1304,7 @@ static bool elf_selftest(void) {
  *   counter   twice at the same time: two processes, each in its own address space
  *   libctest  checks the C library, with two command line arguments
  *   filetest  checks the file system calls and the file part of the C library
+ *   forktest  checks fork, exec and waitpid
  * Afterwards no memory may be left over.
  */
 static bool usermode_selftest(void) {
@@ -1330,6 +1337,11 @@ static bool usermode_selftest(void) {
     if (run_program("filetest", "") != USER_OK) return false;
     if (user_last_exit != 0) return false;
 
+    /* programs that start programs: fork, exec, waitpid */
+    user_last_exit = -1;
+    if (run_program("forktest", "") != USER_OK) return false;
+    if (user_last_exit != 0) return false;
+
     return pmm_free_frames() == free_before;   /* nothing leaked */
 }
 
@@ -1356,7 +1368,7 @@ static void usermode_start(void) {
         fail("user-mode self-test");
         return;
     }
-    ok("user-mode self-test passed (programs from /bin, system calls, address spaces, C library, files)");
+    ok("user-mode self-test passed (programs from /bin, system calls, address spaces, C library, files, fork/exec/wait)");
 }
 
 void kernel_main(uint32_t magic, uint32_t mbi_addr) {

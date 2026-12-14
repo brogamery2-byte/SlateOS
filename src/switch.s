@@ -65,4 +65,35 @@ enter_user_mode:
     push %ecx              /* eip */
     iret
 
+/*
+ * void fork_return(const struct regs *r)
+ *
+ * Used by the child of a fork. r holds the registers the parent had when it
+ * called fork (see regs.h for the layout; the numbers below are the offsets of
+ * its fields). We load them, except that eax, the result of the system call,
+ * is 0 in the child, and return to user mode with iret.
+ */
+.global fork_return
+fork_return:
+    cli
+    mov 4(%esp), %esi
+    push 72(%esi)          /* ss */
+    push 68(%esi)          /* user esp */
+    push 64(%esi)          /* eflags */
+    push 60(%esi)          /* cs */
+    push 56(%esi)          /* eip */
+    mov 16(%esi), %edi
+    mov 24(%esi), %ebp
+    mov 32(%esi), %ebx
+    mov 36(%esi), %edx
+    mov 40(%esi), %ecx
+    mov 20(%esi), %esi     /* last: esi was our pointer to the saved registers */
+    mov $0x23, %ax
+    mov %ax, %ds
+    mov %ax, %es
+    mov %ax, %fs
+    mov %ax, %gs
+    xor %eax, %eax         /* fork returns 0 in the child */
+    iret
+
 .section .note.GNU-stack,"",@progbits

@@ -6,12 +6,26 @@
  * descriptors to handles of the VFS's table of open files. Descriptors 0, 1
  * and 2 are the keyboard and the console and are handled in kernel.c, so
  * files start at 3.
+ *
+ * After a fork, parent and child have the same handle in their tables. So
+ * every handle has a count of how many descriptors point at it, and the VFS
+ * only closes the file when that count drops to zero.
  */
 #include "fsys.h"
 #include "vfs.h"
 #include "task.h"
 #include "user.h"
 #include "syscall.h"
+
+static uint16_t refs[VFS_MAX_OPEN];   /* how many descriptors use each VFS handle */
+
+/* One descriptor stops using this handle. */
+static int release(int h) {
+    if (h < 0 || h >= VFS_MAX_OPEN) return VFS_EBADF;
+    if (refs[h] > 0) refs[h]--;
+    if (refs[h] == 0) return vfs_close(h);
+    return 0;
+}
 
 static int handle_of(int fd) {
     if (fd < 3 || fd >= FD_MAX) return VFS_EBADF;
@@ -37,7 +51,11 @@ static int do_open(uint32_t path_ptr, uint32_t flags) {
     int h = vfs_open(path, flags);
     if (h < 0) return h;
     int fd = alloc_fd(h);
-    if (fd < 0) vfs_close(h);
+    if (fd < 0) {
+        vfs_close(h);
+        return fd;
+    }
+    refs[h] = 1;
     return fd;
 }
 
@@ -45,7 +63,7 @@ static int do_close(uint32_t fd) {
     int h = handle_of((int)fd);
     if (h < 0) return h;
     task_current()->fds[fd] = -1;
-    return vfs_close(h);
+    return release(h);
 }
 
 static int do_read(uint32_t fd, uint32_t buf, uint32_t len) {
@@ -131,8 +149,15 @@ int fsys_call(uint32_t num, uint32_t a, uint32_t b, uint32_t c) {
 void fsys_close_all(int *fds) {
     for (int fd = 3; fd < FD_MAX; fd++) {
         if (fds[fd] >= 0) {
-            vfs_close(fds[fd]);
+            release(fds[fd]);
             fds[fd] = -1;
         }
+    }
+}
+
+void fsys_dup_fds(int *dst, const int *src) {
+    for (int fd = 3; fd < FD_MAX; fd++) {
+        dst[fd] = src[fd];
+        if (src[fd] >= 0 && src[fd] < VFS_MAX_OPEN) refs[src[fd]]++;
     }
 }

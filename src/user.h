@@ -39,6 +39,14 @@ enum user_result {
  */
 enum user_result user_run(const char *name, const char *args, uint32_t *task_id);
 
+/*
+ * Put a program into an address space: the program from its ELF file, a stack,
+ * and the command line on the stack. Returns where to start and what stack
+ * pointer to start with. Used to start programs, and by exec.
+ */
+bool user_build_image(uint32_t aspace, const uint8_t *image, uint32_t size,
+                      const char *name, const char *args, uint32_t *entry, uint32_t *sp);
+
 /* Read a program's file into memory (kmalloc, free it with kfree). 0 or a negative VFS error. */
 int user_read_program(const char *name, uint8_t **image, uint32_t *size);
 

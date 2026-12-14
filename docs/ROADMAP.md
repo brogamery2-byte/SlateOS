@@ -28,8 +28,10 @@ See [PHASE1.md](PHASE1.md) for interrupts and [MEMORY.md](MEMORY.md) for memory.
 - [x] ELF loader: programs are real ELF executables, validated before loading, see [ELF.md](ELF.md)
 - [x] C library for user programs: printf, malloc, string functions, argc/argv, see [LIBC.md](LIBC.md)
 - [x] System calls for memory (`sbrk`) and keyboard input (`getchar`)
+- [x] Process control: `fork`, `exec` and `waitpid`, zombies and exit codes, shared open files, `spawn`, and a shell written as a program (`sh`), see [PROCESS_CONTROL.md](PROCESS_CONTROL.md)
 - [ ] Make the heap and the console safe against task switches (locks)
-- [ ] Process control: `fork`, `exec` and `wait`, so programs can start programs
+- [ ] Pipes and redirection (`dup2`, `pipe`), signals
+- [ ] Copy on write for `fork`
 
 ## Phase 3 - Storage and filesystem (in progress)
 
@@ -48,6 +50,7 @@ See [PHASE1.md](PHASE1.md) for interrupts and [MEMORY.md](MEMORY.md) for memory.
 ## Phase 4 - Console userland and the Toolbox
 
 - [ ] Move the shell out of the kernel into a user program, with pipes and redirection
+  - [x] A first user-mode shell exists (`sh`): it runs programs, waits for them and supports `&`. The kernel's own shell is still what starts at boot
 - [ ] Terminal app with line editing and history
 - [ ] Slate Toolbox ported as user programs: zip, unzip, file search and the rest of the set from Slate
   - [x] First tools exist: `ls`, `cat`, `wc`, `cp`, `rm`, `mkdir`, `write`, `echo`, `calc`
@@ -59,7 +62,7 @@ See [PHASE1.md](PHASE1.md) for interrupts and [MEMORY.md](MEMORY.md) for memory.
 
 This needs the pieces before it: accounts live in files (a disk that survives reboots, phase 3), and logging in and switching users needs a shell and programs running in user mode (phases 2 and 4).
 
-- [ ] Every process has a user id and group id, root is 0 (a small step that can come before the disk file system)
+- [ ] Every process has a user id and group id, root is 0 (a small step that can come before the disk file system). Children inherit them across `fork` and `exec`
 - [ ] Privileged system calls (rebooting, killing other users' processes, changing the clock) only for root
 - [ ] File owners and permission bits (read, write, execute) checked by the kernel
 - [ ] `/etc/passwd`-style account files and password hashing (SHA-256 with a salt)
@@ -117,7 +120,7 @@ A blocklist that is a plain file on the disk can be edited by anyone who can wri
 
 - **i686 first.** 32-bit x86 with GRUB and Multiboot is the simplest way to get a working kernel. A move to x86_64 with UEFI is a likely step around phases 2 to 3, before the codebase gets large.
 - **Console before desktop.** Everything the desktop needs (memory, processes, filesystem) is built and tested through the console first.
-- **Test in QEMU.** CI boots every commit in QEMU and checks the serial output, so regressions show up early. The boot log includes self-tests for memory, the file system, the disk, the scheduler, the ELF loader, user mode, the C library and the file calls, and CI also checks that processes are isolated from each other and that the disk test leaves the disk as it found it.
+- **Test in QEMU.** CI boots every commit in QEMU and checks the serial output, so regressions show up early. The boot log includes self-tests for memory, the file system, the disk, the scheduler, the ELF loader, user mode, the C library, the file calls and fork/exec/wait, and CI also checks that processes are isolated from each other and that the disk test leaves the disk as it found it.
 - **Memory limits for now.** The page allocator manages the first 1 GiB of RAM, and the heap can grow to 16 MiB. Both are constants in `src/mem.c`. A user process can have a heap of up to 6 MiB.
-- **Code layout.** Memory lives in `src/mem.c`, tasks in `src/task.c` and `src/switch.s`, segments in `src/gdt.c`, user programs in `src/user.c`, `src/elf.c` and `user/` (with the C library in `user/libc/`), files in `src/vfs.c`, `src/fs_tar.c`, `src/fs_ram.c` and `src/fsys.c`, disks in `src/blk.c` and `src/ata.c`. Console, interrupts, timer, keyboard, system calls and the shell are still together in `src/kernel.c`, and get split into modules once more of the kernel needs to share them.
+- **Code layout.** Memory lives in `src/mem.c`, tasks in `src/task.c` and `src/switch.s`, process control in `src/process.c`, segments in `src/gdt.c`, user programs in `src/user.c`, `src/elf.c` and `user/` (with the C library in `user/libc/`), files in `src/vfs.c`, `src/fs_tar.c`, `src/fs_ram.c` and `src/fsys.c`, disks in `src/blk.c` and `src/ata.c`. Console, interrupts, timer, keyboard, system calls and the shell are still together in `src/kernel.c`, and get split into modules once more of the kernel needs to share them.
 - **Open decisions:** kernel language (C now, Rust possible later), how Toolbox tools are packaged.

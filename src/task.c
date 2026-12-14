@@ -6,6 +6,10 @@
  * run at the same time. Most tasks are kernel threads (ring 0). A task can
  * also run a user program in ring 3 (see user.c), and then it has an
  * address space of its own.
+ *
+ * A task that ends goes through these states: dead (it has stopped running),
+ * then either unused (its slot is free again) or, if a parent process is
+ * still around to ask about it, zombie until the parent collects its exit code.
  */
 #include "task.h"
 #include "mem.h"
@@ -84,6 +88,7 @@ void sched_init(void) {
     tasks[0].id = next_id++;
     copy_name(tasks[0].name, "shell");
     tasks[0].state = TASK_RUNNING;
+    tasks[0].parent = TASK_INVALID;
     for (uint32_t i = 0; i < FD_MAX; i++) tasks[0].fds[i] = -1;
     current = &tasks[0];
     cur_index = 0;
@@ -130,6 +135,8 @@ static uint32_t create(const char *name, task_entry_t entry, void *arg, bool use
     t->user_entry = user_entry;
     t->user_sp = user_sp;
     t->brk = brk;
+    t->parent = TASK_INVALID;
+    t->exit_code = 0;
     for (uint32_t i = 0; i < FD_MAX; i++) t->fds[i] = -1;   /* no files open */
 
     /*
@@ -162,6 +169,23 @@ uint32_t task_create_user(const char *name, task_entry_t entry, void *arg, uint3
     return create(name, entry, arg, true, pagedir, user_entry, user_sp, brk);
 }
 
+uint32_t task_create_forked(const struct task *parent, task_entry_t entry, void *arg, uint32_t pagedir) {
+    uint32_t f = irq_save();   /* nothing may run the child before we have set it up */
+    uint32_t id = create(parent->name, entry, arg, true, pagedir, 0, 0, parent->brk);
+    if (id != TASK_INVALID) {
+        for (uint32_t i = 0; i < MAX_TASKS; i++) {
+            struct task *t = &tasks[i];
+            if (t->state != TASK_UNUSED && t->id == id) {
+                t->parent = parent->id;
+                fsys_dup_fds(t->fds, parent->fds);
+                break;
+            }
+        }
+    }
+    irq_restore(f);
+    return id;
+}
+
 void task_yield(void) {
     uint32_t f = irq_save();
     schedule();
@@ -191,8 +215,9 @@ bool task_kill(uint32_t id) {
     uint32_t f = irq_save();
     for (uint32_t i = 0; i < MAX_TASKS; i++) {
         struct task *t = &tasks[i];
-        if (t->state == TASK_UNUSED || t->state == TASK_DEAD || t->id != id) continue;
+        if (t->state == TASK_UNUSED || t->state == TASK_DEAD || t->state == TASK_ZOMBIE || t->id != id) continue;
         if (t == current || t == idle || t == &tasks[0]) break;   /* never the shell or idle */
+        t->exit_code = 137;   /* the usual number for "killed" */
         t->state = TASK_DEAD;
         found = true;
         break;
@@ -206,10 +231,19 @@ bool task_alive(uint32_t id) {
     uint32_t f = irq_save();
     for (uint32_t i = 0; i < MAX_TASKS; i++) {
         const struct task *t = &tasks[i];
-        if (t->id == id && t->state != TASK_UNUSED && t->state != TASK_DEAD) alive = true;
+        if (t->id == id && t->state != TASK_UNUSED && t->state != TASK_DEAD && t->state != TASK_ZOMBIE) alive = true;
     }
     irq_restore(f);
     return alive;
+}
+
+static bool parent_alive(uint32_t id) {
+    for (uint32_t i = 0; i < MAX_TASKS; i++) {
+        const struct task *p = &tasks[i];
+        if (p->id == id && (p->state == TASK_READY || p->state == TASK_RUNNING || p->state == TASK_SLEEPING))
+            return true;
+    }
+    return false;
 }
 
 /* A task can't free its own stack while it is still using it, so finished
@@ -218,19 +252,51 @@ void task_reap(void) {
     uint32_t f = irq_save();
     for (uint32_t i = 0; i < MAX_TASKS; i++) {
         struct task *t = &tasks[i];
-        if (t->state == TASK_DEAD && t != current && t->stack) {
-            if (t->user) {
-                fsys_close_all(t->fds);       /* close the files it left open */
-                aspace_destroy(t->pagedir);   /* give back all of the program's memory */
-                t->pagedir = 0;
-                t->user = false;
-            }
-            kfree(t->stack);
-            t->stack = 0;
-            t->state = TASK_UNUSED;
+        if (t->state != TASK_DEAD || t == current || !t->stack) continue;
+
+        if (t->user) {
+            fsys_close_all(t->fds);       /* close the files it left open */
+            aspace_destroy(t->pagedir);   /* give back all of the program's memory */
+            t->pagedir = 0;
+            t->user = false;
         }
+        kfree(t->stack);
+        t->stack = 0;
+
+        /* the children of this task lose their parent: nobody is left to wait for them */
+        for (uint32_t j = 0; j < MAX_TASKS; j++) {
+            struct task *c = &tasks[j];
+            if (c == t || c->state == TASK_UNUSED || c->parent != t->id) continue;
+            c->parent = TASK_INVALID;
+            if (c->state == TASK_ZOMBIE) c->state = TASK_UNUSED;
+        }
+
+        /* a child whose parent is still around stays as a zombie, to keep its exit code */
+        t->state = (t->parent != TASK_INVALID && parent_alive(t->parent)) ? TASK_ZOMBIE : TASK_UNUSED;
     }
     irq_restore(f);
+}
+
+int task_wait_poll(uint32_t parent_id, uint32_t pid, int *code) {
+    int result = -1;   /* no matching child so far */
+    uint32_t f = irq_save();
+    for (uint32_t i = 0; i < MAX_TASKS; i++) {
+        struct task *t = &tasks[i];
+        if (t->state == TASK_UNUSED || t->parent != parent_id) continue;
+        if (pid != TASK_INVALID && t->id != pid) continue;
+
+        if (t->state == TASK_ZOMBIE) {   /* it has ended: collect it, and its slot is free again */
+            uint32_t id = t->id;
+            *code = t->exit_code;
+            t->parent = TASK_INVALID;
+            t->state = TASK_UNUSED;
+            irq_restore(f);
+            return (int)id;
+        }
+        result = 0;   /* a matching child exists, but is still running */
+    }
+    irq_restore(f);
+    return result;
 }
 
 struct task *task_current(void) {
@@ -247,6 +313,7 @@ const char *task_state_name(enum task_state s) {
     case TASK_RUNNING:  return "running";
     case TASK_SLEEPING: return "sleeping";
     case TASK_DEAD:     return "dead";
+    case TASK_ZOMBIE:   return "zombie";
     default:            return "unused";
     }
 }

@@ -4,9 +4,9 @@ A from-scratch operating system. It starts as a console, then grows a desktop.
 
 SlateOS is the predecessor of **Slate**, the custom ROM for Nyxian. The long-term plan is to bring the Slate Toolbox and the tools from earlier projects over to run natively on SlateOS.
 
-> Status: **phase 3, storage**. The kernel boots, handles interrupts, manages memory, runs several tasks at once and runs real ELF programs in user mode (ring 3), each in a private address space. It has a **file system** (an initial ramdisk with the programs in `/bin`, and a RAM disk in `/tmp`) and now a **disk driver**: it finds IDE disks and their partitions and can read and write sectors. A file system on the disk, so that files survive a reboot, comes next, then `fork`/`exec`, the Toolbox, users and updates. See [docs/ROADMAP.md](docs/ROADMAP.md).
+> Status: **phase 3, storage, and phase 2 finished**. The kernel boots, handles interrupts, manages memory, runs several tasks at once and runs real ELF programs in user mode (ring 3), each in a private address space. Programs can **start programs** with `fork`, `exec` and `waitpid`, and there is a shell written as a program. It has a file system (an initial ramdisk with the programs in `/bin`, and a RAM disk in `/tmp`) and a disk driver that finds IDE disks and partitions. A file system on the disk, so that files survive a reboot, comes next, then pipes, the Toolbox, users and updates. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
-**New to OS development?** Read [HOWWORK.md](HOWWORK.md). It explains how the code works step by step, and how to start writing an OS of your own. Then read [docs/PHASE1.md](docs/PHASE1.md) (interrupts), [docs/MEMORY.md](docs/MEMORY.md) (memory), [docs/PROCESSES.md](docs/PROCESSES.md) (tasks and the scheduler), [docs/USERMODE.md](docs/USERMODE.md) (user mode and system calls), [docs/ADDRESS_SPACES.md](docs/ADDRESS_SPACES.md) (private memory for each program), [docs/ELF.md](docs/ELF.md) (loading executables), [docs/LIBC.md](docs/LIBC.md) (the C library), [docs/FILESYSTEM.md](docs/FILESYSTEM.md) (files) and [docs/STORAGE.md](docs/STORAGE.md) (disks).
+**New to OS development?** Read [HOWWORK.md](HOWWORK.md). It explains how the code works step by step, and how to start writing an OS of your own. Then read [docs/PHASE1.md](docs/PHASE1.md) (interrupts), [docs/MEMORY.md](docs/MEMORY.md) (memory), [docs/PROCESSES.md](docs/PROCESSES.md) (tasks and the scheduler), [docs/USERMODE.md](docs/USERMODE.md) (user mode and system calls), [docs/ADDRESS_SPACES.md](docs/ADDRESS_SPACES.md) (private memory for each program), [docs/ELF.md](docs/ELF.md) (loading executables), [docs/LIBC.md](docs/LIBC.md) (the C library), [docs/FILESYSTEM.md](docs/FILESYSTEM.md) (files), [docs/STORAGE.md](docs/STORAGE.md) (disks) and [docs/PROCESS_CONTROL.md](docs/PROCESS_CONTROL.md) (fork, exec and wait).
 
 ## What works today
 
@@ -24,9 +24,10 @@ SlateOS is the predecessor of **Slate**, the custom ROM for Nyxian. The long-ter
 - **C library**: `printf`, `malloc` (on top of an `sbrk` system call), string functions, `qsort`, `argc`/`argv`, keyboard input, and files (`fopen`, `fgets`, `opendir`, ...)
 - **File system**: a virtual file system (VFS) with an initial ramdisk (a tar archive inside the kernel, mounted at `/`, read-only) and a RAM disk (mounted at `/tmp`, read-write). Per-process file descriptors
 - **Programs are files**: they are loaded from `/bin`, and the shell runs any program by name (end a line with `&` for the background)
+- **Process control**: `fork` (copies the address space), `exec` (replaces the program), `waitpid` with exit codes, zombies and `WNOHANG`, open files shared between parent and child, and `spawn`
 - **Disks**: an ATA (IDE) driver using PIO and LBA28, a block device layer, MBR partitions (`hda`, `hda1`...), and a safe read/write self-test
-- Programs: `hello`, `evil`, `counter`, `echo`, `calc`, `libctest`, `filetest`, and the first tools `ls`, `cat`, `wc`, `cp`, `rm`, `mkdir` and `write`
-- Boot-time self-tests for memory, the file system, the disk, the scheduler, the ELF loader, user mode, the C library and the file calls, plus an isolation check in CI
+- Programs: `hello`, `evil`, `counter`, `echo`, `calc`, `sh`, `libctest`, `filetest`, `forktest`, and the first tools `ls`, `cat`, `wc`, `cp`, `rm`, `mkdir` and `write`
+- Boot-time self-tests for memory, the file system, the disk, the scheduler, the ELF loader, user mode, the C library, the file calls and fork/exec/wait, plus an isolation check in CI
 - Built-in shell: `help`, `version`, `about`, `echo`, `uptime`, `mem`, `memtest`, `disks`, `sector`, `ps`, `spawn`, `kill`, `run`, `start`, `elfinfo`, `clear`, `crash`, `pagefault`, `reboot`, `halt`
 
 ## Try it
@@ -38,14 +39,16 @@ slate> cat /etc/motd
 slate> wc /home/welcome.txt         lines, words, bytes
 slate> write /tmp/note.txt hello from SlateOS
 slate> cat /tmp/note.txt
-slate> cp /etc/motd /tmp/motd
 slate> calc                         an interactive calculator (type quit to leave)
 slate> hello                        a user program: prints, sleeps, exits
 slate> evil                         a program that tries to read kernel memory
 slate> counter &                    start a program in the background
 slate> ps
+slate> sh                           a shell that is a program (leave it with: exit)
+sh> ls /bin
+sh> echo hello from a child
+sh> exit
 slate> disks                        disks and partitions (needs a disk, see below)
-slate> sector hda 0                 look at the first sector of a disk
 ```
 
 Files in `/tmp` are lost when the machine restarts. `/` is read-only.
@@ -78,11 +81,13 @@ GitHub Actions builds the kernel and ISO on every push, boots both in QEMU with 
 ```
 src/boot.s              Multiboot header and entry point
 src/interrupt.s         GDT/IDT loaders and interrupt entry stubs
-src/switch.s            Context switch, new tasks, jump into user mode
+src/switch.s            Context switch, new tasks, jump into user mode, return from fork
 src/kernel.c            Console, interrupts, system calls, timer, keyboard, shell
+src/regs.h              The registers saved on every interrupt and system call
 src/gdt.c, src/gdt.h    Segments (kernel and user) and the TSS
 src/mem.c, src/mem.h    Page allocator, paging, address spaces and the kernel heap
-src/task.c, src/task.h  Tasks and the scheduler
+src/task.c, src/task.h  Tasks and the scheduler, zombies and wait
+src/process.c           fork, exec and wait
 src/elf.c, src/elf.h    The ELF loader
 src/user.c, src/user.h  Starting user programs from files: stack, arguments, heap (sbrk)
 src/vfs.c, src/vfs.h    The virtual file system: paths, mounts, open files
@@ -96,13 +101,13 @@ src/kstring.c           memcpy, strlen, ... for the kernel
 src/syscall.h           System call numbers, flags and structures
 src/cpu.h               Disabling and restoring interrupts
 initrd/                 Files that go into the initial ramdisk (/etc, /home, ...)
-user/                   User programs (hello.c, ls.c, cat.c, ...)
-user/libc/              The C library: crt0.s, string.c, stdio.c, stdlib.c, file.c, headers
+user/                   User programs (hello.c, sh.c, ls.c, ...)
+user/libc/              The C library: crt0.s, string.c, stdio.c, stdlib.c, file.c, process.c, headers
 user/usys.h             Raw system call wrappers, used by the C library
 linker.ld               Kernel memory layout
 iso/boot/grub/grub.cfg  GRUB menu entry for the ISO
 HOWWORK.md              How it works, and how to write your own OS
-docs/                   PHASE1, MEMORY, PROCESSES, USERMODE, ADDRESS_SPACES, ELF, LIBC, FILESYSTEM, STORAGE guides and the ROADMAP
+docs/                   PHASE1, MEMORY, PROCESSES, USERMODE, ADDRESS_SPACES, ELF, LIBC, FILESYSTEM, STORAGE, PROCESS_CONTROL guides and the ROADMAP
 .github/workflows/      CI
 .devcontainer/          Codespaces setup
 ```

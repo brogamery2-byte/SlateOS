@@ -7,12 +7,12 @@ LDFLAGS := -m elf_i386 -T linker.ld -nostdlib
 
 # User programs are compiled like the kernel, with the C library's headers.
 USER_CFLAGS := $(CFLAGS) -Isrc -Iuser -Iuser/libc/include
-USER_PROGS  := hello evil counter libctest echo calc ls cat wc mkdir rm cp write filetest
+USER_PROGS  := hello evil counter libctest echo calc ls cat wc mkdir rm cp write filetest forktest sh
 
 BUILD  := build
-OBJS   := $(BUILD)/boot.o $(BUILD)/interrupt.o $(BUILD)/switch.o $(BUILD)/gdt.o $(BUILD)/mem.o $(BUILD)/kstring.o $(BUILD)/vfs.o $(BUILD)/fs_tar.o $(BUILD)/fs_ram.o $(BUILD)/fsys.o $(BUILD)/blk.o $(BUILD)/ata.o $(BUILD)/task.o $(BUILD)/elf.o $(BUILD)/user.o $(BUILD)/initrd.o $(BUILD)/kernel.o
+OBJS   := $(BUILD)/boot.o $(BUILD)/interrupt.o $(BUILD)/switch.o $(BUILD)/gdt.o $(BUILD)/mem.o $(BUILD)/kstring.o $(BUILD)/vfs.o $(BUILD)/fs_tar.o $(BUILD)/fs_ram.o $(BUILD)/fsys.o $(BUILD)/blk.o $(BUILD)/ata.o $(BUILD)/task.o $(BUILD)/process.o $(BUILD)/elf.o $(BUILD)/user.o $(BUILD)/initrd.o $(BUILD)/kernel.o
 USER_ELFS := $(foreach p,$(USER_PROGS),$(BUILD)/$(p).elf)
-LIBC_OBJS := $(BUILD)/libc/string.o $(BUILD)/libc/stdio.o $(BUILD)/libc/stdlib.o $(BUILD)/libc/syscalls.o $(BUILD)/libc/file.o
+LIBC_OBJS := $(BUILD)/libc/string.o $(BUILD)/libc/stdio.o $(BUILD)/libc/stdlib.o $(BUILD)/libc/syscalls.o $(BUILD)/libc/file.o $(BUILD)/libc/process.o
 LIBC_HEADERS := $(wildcard user/libc/include/*.h) $(wildcard user/libc/include/sys/*.h)
 INITRD_FILES := $(shell find initrd -type f)
 KERNEL := $(BUILD)/slateos.bin

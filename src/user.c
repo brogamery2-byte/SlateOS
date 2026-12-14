@@ -119,6 +119,23 @@ static uint32_t build_args(uint8_t *page, uint32_t page_va, const char *name, co
     return page_va + pos;
 }
 
+bool user_build_image(uint32_t aspace, const uint8_t *image, uint32_t size,
+                      const char *name, const char *args, uint32_t *entry, uint32_t *sp) {
+    /* the program itself: code, data and bss, from the ELF file */
+    if (!elf_load(image, size, aspace, entry)) return false;
+
+    /* the stack: empty zeroed pages just below USER_STACK_TOP */
+    uint32_t top_frame = 0;
+    for (uint32_t i = 0; i < USER_STACK_PAGES; i++) {
+        uint32_t frame = map_zero_page(aspace, USER_STACK_TOP - (i + 1) * PAGE_SIZE);
+        if (!frame) return false;
+        if (i == 0) top_frame = frame;
+    }
+
+    *sp = build_args((uint8_t *)top_frame, USER_STACK_TOP - PAGE_SIZE, name, args);
+    return true;
+}
+
 /* The name for the task: the last part of the path. */
 static const char *base_name(const char *path) {
     const char *last = path;
@@ -154,25 +171,13 @@ enum user_result user_run(const char *name, const char *args, uint32_t *task_id)
         return USER_NO_MEMORY;
     }
 
-    /* the program itself: code, data and bss, from the ELF file */
-    uint32_t entry = 0;
-    bool ok = elf_load(image, size, aspace, &entry);
+    const char *short_name = base_name(path);
+    uint32_t entry = 0, sp = 0;
+    bool ok = user_build_image(aspace, image, size, short_name, args, &entry, &sp);
     kfree(image);   /* the loader has copied what it needs */
 
-    /* the stack: empty zeroed pages just below USER_STACK_TOP */
-    uint32_t top_frame = 0;
-    for (uint32_t i = 0; ok && i < USER_STACK_PAGES; i++) {
-        uint32_t frame = map_zero_page(aspace, USER_STACK_TOP - (i + 1) * PAGE_SIZE);
-        if (!frame) ok = false;
-        else if (i == 0) top_frame = frame;
-    }
-
-    const char *short_name = base_name(path);
     uint32_t id = TASK_INVALID;
-    if (ok) {
-        uint32_t sp = build_args((uint8_t *)top_frame, USER_STACK_TOP - PAGE_SIZE, short_name, args);
-        id = task_create_user(short_name, user_task_entry, 0, aspace, entry, sp, USER_HEAP_BASE);
-    }
+    if (ok) id = task_create_user(short_name, user_task_entry, 0, aspace, entry, sp, USER_HEAP_BASE);
     if (id == TASK_INVALID) {
         aspace_destroy(aspace);   /* frees everything mapped so far */
         irq_restore(f);

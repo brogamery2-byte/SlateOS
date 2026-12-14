@@ -27,6 +27,9 @@
 #define SYS_READDIR 13  /* readdir(fd, index, struct sys_dirent *): 1 if an entry was stored, 0 past the end */
 #define SYS_MKDIR   14  /* mkdir(path) */
 #define SYS_UNLINK  15  /* unlink(path): delete a file or an empty directory */
+#define SYS_FORK    16  /* fork(): copy this process. Returns the child's id in the parent and 0 in the child */
+#define SYS_EXEC    17  /* exec(path, args): replace this process's program. Only returns (-1) if it fails */
+#define SYS_WAITPID 18  /* waitpid(pid, &status, options): wait for a child to end. pid -1 means any child */
 
 /* flags for open */
 #define O_RDONLY 0
@@ -40,6 +43,9 @@
 #define SEEK_SET 0
 #define SEEK_CUR 1
 #define SEEK_END 2
+
+/* options for waitpid */
+#define WNOHANG 1     /* do not wait: return 0 if no child has ended yet */
 
 #define FD_MAX       16   /* file descriptors per process: 0 keyboard, 1 and 2 console, 3 to 15 files */
 #define SYS_NAME_MAX 48   /* longest file name, including the end marker */

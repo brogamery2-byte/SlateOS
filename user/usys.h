@@ -80,4 +80,16 @@ static inline int sys_getchar(void) {
     return syscall3(SYS_GETCHAR, 0, 0, 0);
 }
 
+static inline int sys_fork(void) {
+    return syscall3(SYS_FORK, 0, 0, 0);
+}
+
+static inline int sys_exec(const char *path, const char *args) {
+    return syscall3(SYS_EXEC, (uint32_t)path, (uint32_t)args, 0);
+}
+
+static inline int sys_waitpid(int pid, int *status, int options) {
+    return syscall3(SYS_WAITPID, (uint32_t)pid, (uint32_t)status, (uint32_t)options);
+}
+
 #endif
